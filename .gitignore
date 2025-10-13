@@ -10,6 +10,7 @@
 **/wandb
 **/detailed_trajectories
 **/rollout_logs
+**/alfworld-cache
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
