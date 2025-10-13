@@ -93,7 +93,7 @@ class ARCEnv(BaseDiscreteActionEnv):
         BaseDiscreteActionEnv.__init__(self)
         
         self.mode = mode
-        self.game_id = "lp85-d265526edbaa"
+        self.game_id = game_id if game_id is not None else "lp85-d265526edbaa"
         self.api_key = api_key or os.getenv("ARC_API_KEY")
         # Use production server as default, like in the official docs
 

@@ -672,7 +672,7 @@ def make_envs(config):
         # Get mode separately since it's passed as positional argument
         arc_mode = config.env.get('arc_mode', 'both')
         env_kwargs = {
-            'game_id': 'lp85',  # Always use lp85 games
+            'game_id': config.env.get('game_id', 'lp85-d265526edbaa'),
         }
         _envs = build_arc_envs(
             seed=config.env.seed,

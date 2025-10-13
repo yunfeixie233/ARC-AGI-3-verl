@@ -1,4 +1,15 @@
 set -x
+
+# Load environment variables from .env file
+if [ ! -f .env ]; then
+    echo "Error: .env file not found!"
+    exit 1
+fi
+
+set -a
+source .env
+set +a
+
 ENGINE=${1:-vllm}
 SCRIPT_NAME=$(basename "$0" .sh)
 export VLLM_ATTENTION_BACKEND=XFORMERS
