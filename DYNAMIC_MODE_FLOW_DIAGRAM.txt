@@ -1,0 +1,370 @@
+================================================================================
+           ARC-AGI DYNAMIC MODE PIPELINE FLOW DIAGRAM
+         (when algorithm.filter_groups.enable=True)
+================================================================================
+
+ENTRY POINT: run_arcagi_bs1.sh
+┌──────────────────────────────────────────────────────────────────────────┐
+│ # Configuration sets dynamic mode                                        │
+│ algorithm.filter_groups.enable=True                                      │
+│ algorithm.filter_groups.max_num_gen_batches=<max_try_count>             │
+│ env.rollout.n=<group_size>                                              │
+│                                                                          │
+│ → Launches: python3 -m verl.trainer.main_ppo [configs...]               │
+└──────────────────────────────────────────────────────────────────────────┘
+                                    ↓
+
+STEP 1: main_ppo.py::TaskRunner.run()
+┌──────────────────────────────────────────────────────────────────────────┐
+│ PURPOSE: Initialize trainer components                                   │
+│                                                                          │
+│ # Create environments                                                    │
+│ envs, val_envs = make_envs(config)                                      │
+│                                                                          │
+│ # Create trajectory collector                                           │
+│ traj_collector = TrajectoryCollector(config, tokenizer, processor)      │
+│                                                                          │
+│ # Create trainer with environments and collector                        │
+│ trainer = RayPPOTrainer(                                                │
+│     config=config,                                                      │
+│     traj_collector=traj_collector,                                      │
+│     envs=envs, val_envs=val_envs,                                       │
+│     ...                                                                 │
+│ )                                                                       │
+│ trainer.fit()  # Start training loop                                    │
+└──────────────────────────────────────────────────────────────────────────┘
+                                    ↓
+
+STEP 2: RayPPOTrainer.fit() → calls trajectory collection
+┌──────────────────────────────────────────────────────────────────────────┐
+│ PURPOSE: Training loop calls trajectory collector per epoch             │
+│                                                                          │
+│ # In training loop (per epoch):                                         │
+│ gen_batch_output = self.traj_collector.multi_turn_loop(                │
+│     gen_batch=gen_batch,                                                │
+│     actor_rollout_wg=self.actor_rollout_wg,                            │
+│     envs=self.envs,                                                     │
+│     is_train=True,                                                      │
+│     global_step=self.global_steps                                       │
+│ )                                                                       │
+└──────────────────────────────────────────────────────────────────────────┘
+                                    ↓
+
+STEP 3: rollout_loop.py::TrajectoryCollector.multi_turn_loop()
+┌──────────────────────────────────────────────────────────────────────────┐
+│ PURPOSE: Route to dynamic or vanilla mode based on config               │
+│                                                                          │
+│ if is_train:                                                            │
+│     gen_batch = gen_batch.repeat(repeat_times=self.config.env.rollout.n)│
+│                                                                          │
+│ if self.config.algorithm.filter_groups.enable and is_train:            │
+│     # DYNAMIC MODE - Go to dynamic_multi_turn_loop                      │
+│     total_batch_list, episode_rewards, ... = \                          │
+│         self.dynamic_multi_turn_loop(...)                               │
+│ else:                                                                   │
+│     # Vanilla mode (not shown in this diagram)                          │
+│                                                                          │
+│ # After collection, gather rollout data                                 │
+│ gen_batch_output = self.gather_rollout_data(...)                       │
+└──────────────────────────────────────────────────────────────────────────┘
+                                    ↓
+
+STEP 4: rollout_loop.py::dynamic_multi_turn_loop()
+┌──────────────────────────────────────────────────────────────────────────┐
+│ PURPOSE: Keep sampling until target batch size is met                   │
+│         (Adaptive sampling - keeps generating until enough good data)   │
+│                                                                          │
+│ total_batch_list = []                                                   │
+│ total_episode_rewards, total_episode_lengths = [], []                   │
+│ total_success, total_traj_uid = [], []                                  │
+│ try_count = 0                                                           │
+│ max_try_count = self.config.algorithm.filter_groups.max_num_gen_batches│
+│ target_size = self.config.data.train_batch_size * self.config.env.rollout.n│
+│                                                                          │
+│ while len(total_batch_list) < target_size and try_count < max_try_count:│
+│     try_count += 1                                                      │
+│                                                                          │
+│     # CRITICAL: log_to_wandb=False prevents intermediate logging        │
+│     batch_list, episode_rewards, ... = self.vanilla_multi_turn_loop(   │
+│         gen_batch=gen_batch,                                            │
+│         actor_rollout_wg=actor_rollout_wg,                             │
+│         envs=envs,                                                      │
+│         global_step=global_step,                                        │
+│         log_to_wandb=False  # Disable intermediate logging              │
+│     )                                                                   │
+│                                                                          │
+│     # Filter trajectories based on success criteria                     │
+│     batch_list, episode_rewards, ... = filter_group_data(              │
+│         batch_list, episode_rewards, ...,                               │
+│         config=self.config,                                             │
+│         last_try=(try_count == max_try_count)                          │
+│     )                                                                   │
+│                                                                          │
+│     # Accumulate filtered data                                          │
+│     total_batch_list.extend(batch_list)                                │
+│     total_episode_rewards.append(episode_rewards)                       │
+│     total_episode_lengths.append(episode_lengths)                       │
+│     total_success.append(success)                                       │
+│     total_traj_uid.append(traj_uid)                                     │
+│                                                                          │
+│ # WANDB LOGGING POINT: Log once with all aggregated data               │
+│ self._log_trajectories_to_wandb(                                        │
+│     total_batch_list=total_batch_list,                                  │
+│     total_infos=[],  # Empty for dynamic mode                          │
+│     episode_rewards=total_episode_rewards,                              │
+│     ...                                                                 │
+│ )                                                                       │
+│                                                                          │
+│ return total_batch_list, total_episode_rewards, ...                     │
+└──────────────────────────────────────────────────────────────────────────┘
+                    ↓ (called repeatedly in loop above)
+
+STEP 5: rollout_loop.py::vanilla_multi_turn_loop()
+┌──────────────────────────────────────────────────────────────────────────┐
+│ PURPOSE: Handle retry logic wrapper for single batch collection         │
+│                                                                          │
+│ drop_failed_rollouts = self.config.algorithm.get('drop_failed_rollouts')│
+│ max_retry_attempts = self.config.algorithm.get('max_rollout_retry_attempts')│
+│                                                                          │
+│ if max_retry_attempts > 1:                                              │
+│     # Retry with multiple attempts                                      │
+│     return self._vanilla_multi_turn_loop_with_retry(                   │
+│         gen_batch, actor_rollout_wg, envs,                             │
+│         global_step, max_attempts=max_retry_attempts,                  │
+│         drop_failed=drop_failed_rollouts,                              │
+│         log_to_wandb=log_to_wandb  # False in dynamic mode             │
+│     )                                                                   │
+│ else:                                                                   │
+│     # Single attempt                                                    │
+│     try:                                                                │
+│         return self._vanilla_multi_turn_loop_single_batch(             │
+│             gen_batch, actor_rollout_wg, envs,                         │
+│             global_step, log_to_wandb=log_to_wandb                     │
+│         )                                                               │
+│     except Exception as e:                                              │
+│         if drop_failed_rollouts:                                        │
+│             return ([], np.array([]), ...)  # Return empty             │
+│         else:                                                           │
+│             raise  # Fail fast                                          │
+└──────────────────────────────────────────────────────────────────────────┘
+                                    ↓
+
+STEP 6: rollout_loop.py::_vanilla_multi_turn_loop_with_retry()
+┌──────────────────────────────────────────────────────────────────────────┐
+│ PURPOSE: Retry wrapper with max attempts                                │
+│                                                                          │
+│ attempt = 0                                                             │
+│ while attempt < max_attempts:                                           │
+│     attempt += 1                                                        │
+│     try:                                                                │
+│         result = self._vanilla_multi_turn_loop_single_batch(           │
+│             gen_batch, actor_rollout_wg, envs,                         │
+│             global_step, log_to_wandb=log_to_wandb  # False in dynamic │
+│         )                                                               │
+│         return result  # Success, return immediately                    │
+│     except Exception as e:                                              │
+│         if attempt >= max_attempts:                                     │
+│             if drop_failed:                                             │
+│                 return ([], np.array([]), ...)  # Return empty         │
+│             else:                                                       │
+│                 raise  # Raise exception                                │
+│         continue  # Try again                                           │
+└──────────────────────────────────────────────────────────────────────────┘
+                                    ↓
+
+STEP 7: rollout_loop.py::_vanilla_multi_turn_loop_single_batch()
+┌──────────────────────────────────────────────────────────────────────────┐
+│ PURPOSE: Core trajectory collection logic - interact with environments  │
+│                                                                          │
+│ # Initialize environment                                                │
+│ obs, infos = envs.reset(kwargs=gen_batch.non_tensor_batch.pop('env_kwargs'))│
+│                                                                          │
+│ # Generate unique IDs for grouping                                      │
+│ traj_uid = np.array([str(uuid.uuid4()) for _ in range(batch_size)])   │
+│ total_batch_list = [[] for _ in range(batch_size)]                     │
+│ episode_lengths = np.zeros(batch_size)                                  │
+│ episode_rewards = np.zeros(batch_size)                                  │
+│                                                                          │
+│ # Trajectory collection loop (multi-step interaction)                   │
+│ for _step in range(self.config.env.max_steps):                         │
+│     active_masks = np.logical_not(is_done)                             │
+│                                                                          │
+│     # Preprocess observations into model inputs                         │
+│     batch = self.preprocess_batch(gen_batch=gen_batch, obs=obs)        │
+│                                                                          │
+│     # Generate actions from model                                       │
+│     batch_output = actor_rollout_wg.generate_sequences(batch_input)    │
+│                                                                          │
+│     # Decode actions to text                                            │
+│     text_actions = self.tokenizer.batch_decode(batch['responses'])     │
+│                                                                          │
+│     # Step environment with actions                                     │
+│     next_obs, rewards, dones, infos = envs.step(text_actions)          │
+│                                                                          │
+│     # Accumulate rewards and lengths                                    │
+│     episode_rewards[active_masks] += rewards[active_masks]             │
+│     episode_lengths[active_masks] += 1                                  │
+│                                                                          │
+│     # Store step data                                                   │
+│     batch_list = to_list_of_dict(batch)                                │
+│     for i in range(batch_size):                                         │
+│         total_batch_list[i].append(batch_list[i])                      │
+│                                                                          │
+│     # Update done states and observations                               │
+│     is_done = np.logical_or(is_done, dones)                            │
+│     obs = next_obs                                                      │
+│                                                                          │
+│     if is_done.all(): break                                            │
+│                                                                          │
+│ # Evaluate success metrics                                              │
+│ success = envs.success_evaluator(total_infos, total_batch_list, ...)   │
+│                                                                          │
+│ # In dynamic mode: log_to_wandb=False, skip logging here               │
+│ if log_to_wandb:                                                        │
+│     self._log_trajectories_to_wandb(...)  # SKIPPED in dynamic mode    │
+│                                                                          │
+│ return total_batch_list, episode_rewards, episode_lengths, success, traj_uid│
+└──────────────────────────────────────────────────────────────────────────┘
+                    ↓ (calls environment methods)
+
+STEP 8: envs.py::ARCMultiProcessEnv (via EnvironmentManagerBase wrapper)
+┌──────────────────────────────────────────────────────────────────────────┐
+│ PURPOSE: Parallel ARC-AGI environment execution with Ray actors         │
+│                                                                          │
+│ # reset() - Initialize all environments in parallel                     │
+│ def reset(self):                                                        │
+│     seeds = np.random.randint(0, 2**16-1, size=self.env_num)          │
+│     seeds = np.repeat(seeds, self.group_n)  # Repeat for groups        │
+│                                                                          │
+│     # Send reset commands to all workers                                │
+│     futures = [worker.reset.remote(seeds[i])                           │
+│                for i, worker in enumerate(self.workers)]               │
+│     results = ray.get(futures)  # Parallel execution                   │
+│     return obs_list, info_list                                          │
+│                                                                          │
+│ # step() - Execute actions in all environments                          │
+│ def step(self, actions, action_data_list):                             │
+│     # Send step commands to all workers                                 │
+│     futures = [worker.step.remote(action, action_data_list[i])        │
+│                for i, (worker, action) in enumerate(zip(self.workers, actions))]│
+│     results = ray.get(futures)  # Parallel execution                   │
+│     return obs_list, reward_list, done_list, info_list                 │
+│                                                                          │
+│ # Each worker is an ARCWorker Ray actor containing ARCEnv               │
+│ # ARCEnv.step() → calls ARC-AGI-3 API server                           │
+│ #   - Sends POST to API endpoint with action                            │
+│ #   - Receives updated game state                                       │
+│ #   - Returns observation, reward, done, info                           │
+└──────────────────────────────────────────────────────────────────────────┘
+                    ↑                                                      ↓
+                    └────────────────────────────────────────────────────┘
+                         (repeated for each step in trajectory)
+
+BACK TO STEP 4: After loop completes in dynamic_multi_turn_loop()
+┌──────────────────────────────────────────────────────────────────────────┐
+│ # Concatenate all collected batches                                     │
+│ total_episode_rewards = np.concatenate(total_episode_rewards)           │
+│ total_episode_lengths = np.concatenate(total_episode_lengths)           │
+│ total_success = {key: np.concatenate([s[key] for s in total_success])  │
+│                  for key in total_success[0].keys()}                   │
+│ total_traj_uid = np.concatenate(total_traj_uid)                         │
+│                                                                          │
+│ # SINGLE WANDB LOG for all aggregated data                              │
+│ self._log_trajectories_to_wandb(                                        │
+│     total_batch_list=total_batch_list,  # All trajectories             │
+│     total_infos=[],                                                     │
+│     episode_rewards=total_episode_rewards,                              │
+│     episode_lengths=total_episode_lengths,                              │
+│     success=total_success,                                              │
+│     traj_uid=total_traj_uid,                                            │
+│     global_step=global_step                                             │
+│ )                                                                       │
+│                                                                          │
+│ return total_batch_list, total_episode_rewards, ...                     │
+└──────────────────────────────────────────────────────────────────────────┘
+                                    ↓
+
+BACK TO STEP 3: Return to multi_turn_loop()
+┌──────────────────────────────────────────────────────────────────────────┐
+│ # Organize collected trajectories into final DataProto                  │
+│ gen_batch_output = self.gather_rollout_data(                           │
+│     total_batch_list=total_batch_list,                                  │
+│     episode_rewards=total_episode_rewards,                              │
+│     episode_lengths=total_episode_lengths,                              │
+│     success=total_success,                                              │
+│     traj_uid=total_traj_uid                                             │
+│ )                                                                       │
+│                                                                          │
+│ return gen_batch_output  # Return to trainer                            │
+└──────────────────────────────────────────────────────────────────────────┘
+                                    ↓
+
+STEP 9: rollout_loop.py::gather_rollout_data()
+┌──────────────────────────────────────────────────────────────────────────┐
+│ PURPOSE: Flatten trajectories and add metadata to each step             │
+│                                                                          │
+│ effective_batch = []                                                    │
+│ for bs in range(batch_size):                                            │
+│     # Iterate through each step in trajectory                           │
+│     for data in total_batch_list[bs]:                                   │
+│         if data['active_masks']:  # Only active steps                  │
+│             # Add episode-level metadata to each step                   │
+│             data['episode_rewards'] = episode_rewards[bs]              │
+│             data['episode_lengths'] = episode_lengths[bs]              │
+│             for key, value in success_rate.items():                    │
+│                 data[key] = value                                       │
+│             effective_batch.append(data)                                │
+│                                                                          │
+│ # Convert to DataProto format for training                              │
+│ gen_batch_output = DataProto.from_single_dict(                         │
+│     data=collate_fn(effective_batch)                                    │
+│ )                                                                       │
+│                                                                          │
+│ return gen_batch_output                                                 │
+└──────────────────────────────────────────────────────────────────────────┘
+                                    ↓
+
+FINAL: Return to RayPPOTrainer for PPO training
+┌──────────────────────────────────────────────────────────────────────────┐
+│ # Trainer receives gen_batch_output containing:                         │
+│ # - All trajectory steps (flattened)                                    │
+│ # - Episode rewards and lengths                                         │
+│ # - Success metrics                                                     │
+│ # - Model inputs/outputs for each step                                  │
+│                                                                          │
+│ # This data is then used for:                                           │
+│ # 1. Advantage computation (GIGPO)                                      │
+│ # 2. Policy gradient updates                                            │
+│ # 3. Value function training                                            │
+└──────────────────────────────────────────────────────────────────────────┘
+
+================================================================================
+KEY DIFFERENCES IN DYNAMIC MODE vs VANILLA MODE:
+================================================================================
+
+1. ADAPTIVE SAMPLING:
+   - Dynamic mode calls vanilla_multi_turn_loop() MULTIPLE times in a loop
+   - Continues until target_size trajectories collected OR max_try_count reached
+   - Filters trajectories after each batch using filter_group_data()
+
+2. LOGGING STRATEGY:
+   - vanilla_multi_turn_loop() called with log_to_wandb=False
+   - Prevents duplicate logging for each intermediate batch
+   - Single wandb log at end of dynamic_multi_turn_loop() with ALL data
+
+3. DATA AGGREGATION:
+   - Collects multiple batches into total_batch_list
+   - Concatenates rewards, lengths, success metrics across batches
+   - Returns aggregated data structure to multi_turn_loop()
+
+4. RETRY HANDLING:
+   - Retry logic handled WITHIN vanilla_multi_turn_loop() per attempt
+   - If batch fails after retries, returns empty and dynamic loop continues
+   - Dynamic loop keeps trying new batches until target_size or max_try_count
+
+5. STRUCTURE PRESERVATION:
+   - total_batch_list maintains nested structure: List[List[Dict]]
+   - Each trajectory is a list of step dictionaries
+   - Flattening happens in gather_rollout_data() at the end
+
+================================================================================

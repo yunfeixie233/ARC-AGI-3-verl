@@ -1,0 +1,10 @@
+---
+description:
+globs:
+alwaysApply: true
+---
+- Strict style rule: Do not use emojis or emoticons anywhere in your output. This applies to code blocks, inline code, logs, console/terminal output, error messages, filenames, identifiers, comments, string literals, examples, UI text, commit messages, and documentation. Use plain ASCII characters only. 
+
+- Write the requested code without any error handling constructs such as try catch, try except, begin rescue, throws catch, or explicit error checks. If an operation can fail, write it directly and allow errors to propagate or crash. Do not use any fallback method.
+
+- When generating Python code, **do not** use `dict.get()`. Access the key directly (e.g., `value = data["key"]`) and *let it break* with a `KeyError` if the key isn’t present—no silent fall-backs or default values.
