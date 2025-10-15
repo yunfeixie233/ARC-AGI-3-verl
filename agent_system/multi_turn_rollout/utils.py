@@ -132,6 +132,7 @@ def filter_group_data(batch_list : List[Dict],
                         episode_lengths: np.ndarray,
                         success: Dict[str, np.ndarray],
                         traj_uid: np.ndarray,
+                        tool_callings: np.ndarray,
                         config,
                         last_try: bool = False,
                         ):
@@ -141,7 +142,7 @@ def filter_group_data(batch_list : List[Dict],
     Adopted from DAPO (https://arxiv.org/abs/2503.14476)
     """
     if last_try:
-        return batch_list, episode_rewards, episode_lengths, success, traj_uid
+        return batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings
     
     batch_size = config.data.train_batch_size
     group_n = config.env.rollout.n
@@ -175,6 +176,7 @@ def filter_group_data(batch_list : List[Dict],
     episode_lengths = episode_lengths[keep_indices]
     # success = {key: value[keep_indices] for key, value in success.items()}
     traj_uid = traj_uid[keep_indices]
+    tool_callings = tool_callings[keep_indices]
 
-    return batch_list, episode_rewards, episode_lengths, success, traj_uid
+    return batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings
 

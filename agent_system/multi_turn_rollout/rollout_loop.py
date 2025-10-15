@@ -299,18 +299,22 @@ class TrajectoryCollector:
                   "reward", "episode_length", "success_metrics", "image"]
         table = wandb.Table(columns=columns, data=step_data)
         
-        # Compute additional statistics: successful rollouts and first reward=1 step
-        num_successful_rollouts = 0
+        # Compute additional statistics: count trajectories by score
+        score_counts = {}
         first_reward_one_steps = []
         
         for traj_idx, trajectory_steps in enumerate(total_batch_list):
             if len(trajectory_steps) == 0:
                 continue
-            # Check if this trajectory has final_score > 1
+            
+            # Count trajectories by their final score
+            final_score = int(episode_rewards[traj_idx])
+            if final_score not in score_counts:
+                score_counts[final_score] = 0
+            score_counts[final_score] += 1
+            
+            # Track first step where reward = 1 (for backward compatibility)
             if episode_rewards[traj_idx] == 1:
-                num_successful_rollouts += 1
-                
-                # Find the first step where reward = 1
                 for step_idx, step_dict in enumerate(trajectory_steps):
                     step_reward = self._safe_convert(step_dict['rewards'])
                     if step_reward == 1:
@@ -320,13 +324,19 @@ class TrajectoryCollector:
         # Compute average step number for first reward=1
         avg_first_reward_step = np.mean(first_reward_one_steps) if len(first_reward_one_steps) > 0 else 0.0
         
-        # Log to wandb (always use the same key since we log exactly once per global_step)
-        wandb.log({
+        # Build wandb log dict with score counts
+        log_dict = {
             f"trajectory_steps_{global_step:04d}": table,
-            f"rollout_stats/num_successful_rollouts": num_successful_rollouts,
             f"rollout_stats/avg_first_reward_one_step": avg_first_reward_step,
             f"rollout_stats/total_rollouts": len(total_batch_list)
-        }, step=global_step)
+        }
+        
+        # Add counts for each score value
+        for score, count in score_counts.items():
+            log_dict[f"rollout_stats/num_trajectories_score_{score}"] = count
+        
+        # Log to wandb
+        wandb.log(log_dict, step=global_step)
 
     def _safe_convert(self, value):
         """Convert numpy/tensor types to JSON-serializable types."""
