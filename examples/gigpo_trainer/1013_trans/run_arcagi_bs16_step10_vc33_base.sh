@@ -10,10 +10,7 @@ set +a
 ENGINE=${1:-vllm}
 SCRIPT_NAME=$(basename "$0" .sh)
 export VLLM_ATTENTION_BACKEND=XFORMERS
-export WANDB_CACHE_DIR=/lustre/fsw/portfolios/av/projects/av_research/users/shiyil/yunfei/cache
-export WANDB_CONFIG_DIR=/lustre/fsw/portfolios/av/projects/av_research/users/shiyil/yunfei/cache
-export WANDB_DATA_DIR=/lustre/fsw/portfolios/av/projects/av_research/users/shiyil/yunfei/cache
-export WANDB_ARTIFACT_DIR=/lustre/fsw/portfolios/av/projects/av_research/users/shiyil/yunfei/cache
+
 num_cpus_per_env_worker=0.1 # The CPU resource allocated for each environment worker. If you want to use less CPU resources, you can decrease this value.
 
 train_data_size=8
@@ -27,7 +24,7 @@ python3 -m examples.data_preprocess.prepare \
     --val_data_size $val_data_size
 
 ray stop
-pkill -u root ray
+pkill -u ubuntu ray
 
 python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=gigpo \

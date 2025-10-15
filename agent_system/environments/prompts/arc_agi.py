@@ -37,6 +37,46 @@ Example response:
 <answer>(4, 32)</answer>
 """
 
+ARC_AGI_BASIC_TEMPLATE_WITH_HISTORY = """
+# CONTEXT
+You are an agent playing a dynamic game. Your objective is to WIN and avoid GAME_OVER while minimizing actions.
+
+One action produces one Frame. One Frame is made of one or more sequential Grids. Each Grid is a matrix size of 64x64, each cell represents a visual component of the game.
+
+# HISTORY
+Prior to this step, you have already taken {step_count} step(s). Below are the most recent {history_length} actions you took:
+{action_history}
+
+# CURRENT STEP
+You are now at step {current_step}.
+
+# CURRENT GRID:
+<image>
+
+
+# GAME STATE
+Current score: {score}
+
+# INTERACTIVE COMPONENTS
+{component_context}
+
+# TURN
+Based on your action history, the current grid, and interactive components, choose one interactive component to interact with to advance toward your game objective.
+
+# ACTION FORMAT
+You must output ONLY the coordinates where you want to click, in the format (x, y) where:
+- x and y are integers between 0 and 63 (inclusive)
+- The grid is 0-indexed, so (0, 0) is top-left and (63, 63) is bottom-right
+- Coordinates outside this range are invalid and will cause errors
+Do not include any other text, just the coordinates.
+
+Example response:
+<think>
+[Your detailed analysis of your previous actions, the current board state, review of interactive components and their positions, review of game state, and choose one interactive component to interact with to advance toward your game objective.
+</think>
+<answer>(4, 32)</answer>
+"""
+
 ARC_AGI_MATH_TEMPLATE = """
 # CONTEXT
 You are an agent playing a dynamic game. Your objective is to WIN and avoid GAME_OVER while minimizing actions.
@@ -94,7 +134,7 @@ def load_analytical_approach(version: str):
     return module.ANALYTICAL_APPROACH
 
 
-def get_arc_template(template_name: str = "ARC_AGI_BASIC_TEMPLATE", math_version: str = None):
+def get_arc_template(template_name: str = "ARC_AGI_BASIC_TEMPLATE", math_version: str = None, with_history: bool = False):
     """
     Get ARC-AGI template by name.
     
@@ -108,11 +148,14 @@ def get_arc_template(template_name: str = "ARC_AGI_BASIC_TEMPLATE", math_version
                       - 'ARC_AGI_MATH_V4_TEMPLATE': Math template with v4 analytical approach
         math_version: Version of math analytical approach to use (e.g., 'v1', 'v2', 'v3', 'v4')
                      If provided, overrides the version specified in template_name
+        with_history: If True, returns template with history support (default: False)
         
     Returns:
         str: The selected template
     """
     if template_name == 'ARC_AGI_BASIC_TEMPLATE' or template_name == 'basic':
+        if with_history:
+            return ARC_AGI_BASIC_TEMPLATE_WITH_HISTORY
         return ARC_AGI_BASIC_TEMPLATE
     
     if template_name.startswith('ARC_AGI_MATH'):

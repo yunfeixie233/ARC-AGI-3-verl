@@ -32,6 +32,7 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         self.initial_reset_done = False
         self.frame_processor = FrameProcessor()
         self.current_states = []
+        self.pre_text_obs = []  # Store text observations for history (like Sokoban)
     
     def reset(self, kwargs):
         """Reset and handle initial RESET action for ARC-AGI."""
@@ -48,6 +49,8 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         observations = self._format_observations(obs_list, info_list, init=True)
         
         self.current_obs = obs_list
+        # Store text observations for history (like Sokoban pattern)
+        self.pre_text_obs = observations['text']
         
         self.current_states = [info['state'] for info in info_list]
         
@@ -69,9 +72,12 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         
         next_obs_list, reward_list, done_list, info_list = self.envs.step(actions, action_data_list)
         
+        # Store text observations and text actions for history (following Sokoban pattern)
+        # self.pre_text_obs contains the text prompt from previous step
+        # text_actions contains the text actions taken (e.g., "<answer>(4, 32)</answer>")
         self.memory.store({
-            'obs': self.current_obs,
-            'action': actions
+            'text_obs': self.pre_text_obs,
+            'action': text_actions
         })
         
         for i, info in enumerate(info_list):
@@ -80,6 +86,8 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         next_observations = self._format_observations(next_obs_list, info_list)
         
         self.current_obs = next_obs_list
+        # Update pre_text_obs for next iteration (following Sokoban pattern)
+        self.pre_text_obs = next_observations['text']
         self.current_states = [info['state'] for info in info_list]
         
         rewards = to_numpy(reward_list)
@@ -113,6 +121,14 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         
         text_obs = []
         
+        # Fetch history if not initial step and history_length > 0 (following Sokoban pattern)
+        if not init and self.config.env.history_length > 0:
+            memory_contexts, valid_lens = self.memory.fetch(
+                self.config.env.history_length,
+                obs_key="text_obs",
+                action_key="action"
+            )
+        
         for i, (obs, info) in enumerate(zip(obs_list, info_list)):
             if isinstance(obs, dict) and 'grid' in obs:
                 grid = obs['grid']
@@ -129,12 +145,30 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             score = info.get('score', 0)
             
             template_name = self.config.env.get('arc_prompt_template', 'ARC_AGI_BASIC_TEMPLATE')
-            template = get_arc_template(template_name)
             
-            prompt = template.format(
-                component_context=component_context,
-                score=score
-            )
+            # Build prompt with or without history (following Sokoban pattern)
+            if init or self.config.env.history_length <= 0:
+                # No history - initial step or history disabled
+                template = get_arc_template(template_name, with_history=False)
+                prompt = template.format(
+                    component_context=component_context,
+                    score=score
+                )
+            else:
+                # Include history
+                template = get_arc_template(template_name, with_history=True)
+                step_count = len(self.memory[i])
+                current_step = step_count + 1
+                
+                # Format the prompt with history information
+                prompt = template.format(
+                    component_context=component_context,
+                    score=score,
+                    step_count=step_count,
+                    history_length=valid_lens[i],
+                    action_history=memory_contexts[i],
+                    current_step=current_step
+                )
             
             text_obs.append(prompt)
         
