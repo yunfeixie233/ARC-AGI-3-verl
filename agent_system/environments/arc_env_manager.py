@@ -49,8 +49,8 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         observations = self._format_observations(obs_list, info_list, init=True)
         
         self.current_obs = obs_list
-        # Store text observations for history (like Sokoban pattern)
-        self.pre_text_obs = observations['text']
+        # Store text-only observations for history (without <image> tags)
+        self.pre_text_obs = self._build_text_only_obs(obs_list, info_list)
         
         self.current_states = [info['state'] for info in info_list]
         
@@ -73,7 +73,7 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         next_obs_list, reward_list, done_list, info_list = self.envs.step(actions, action_data_list)
         
         # Store text observations and text actions for history (following Sokoban pattern)
-        # self.pre_text_obs contains the text prompt from previous step
+        # self.pre_text_obs contains text-only descriptions (no <image> tags) from previous step
         # text_actions contains the text actions taken (e.g., "<answer>(4, 32)</answer>")
         self.memory.store({
             'text_obs': self.pre_text_obs,
@@ -86,8 +86,8 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         next_observations = self._format_observations(next_obs_list, info_list)
         
         self.current_obs = next_obs_list
-        # Update pre_text_obs for next iteration (following Sokoban pattern)
-        self.pre_text_obs = next_observations['text']
+        # Update pre_text_obs for next iteration - store text-only version without <image> tags
+        self.pre_text_obs = self._build_text_only_obs(next_obs_list, info_list)
         self.current_states = [info['state'] for info in info_list]
         
         rewards = to_numpy(reward_list)
@@ -173,6 +173,32 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             text_obs.append(prompt)
         
         return text_obs
+    
+    def _build_text_only_obs(self, obs_list: List[Any], info_list: List[Dict]) -> List[str]:
+        """
+        Build text-only observations for history storage (no <image> tags).
+        This provides a summary of the observation that can be included in history.
+        """
+        text_only_obs = []
+        
+        for obs, info in zip(obs_list, info_list):
+            if isinstance(obs, dict) and 'grid' in obs:
+                grid = obs['grid']
+            else:
+                grid = obs
+            
+            # Get basic info about the observation
+            grid_array = self._grid_to_array(grid)
+            _, components = self.frame_processor.segment_frame(grid_array)
+            
+            score = info.get('score', 0)
+            state = info.get('state', 'UNKNOWN')
+            
+            # Create a concise text description without <image> tags
+            summary = f"Score: {score}, State: {state}, Components: {len(components)} interactive objects detected"
+            text_only_obs.append(summary)
+        
+        return text_only_obs
     
     def _grid_to_array(self, grid):
         """Convert grid to numpy array for frame processing."""

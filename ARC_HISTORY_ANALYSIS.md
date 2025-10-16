@@ -272,6 +272,29 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
 1. **Image Display:** The `<image>` tag in the prompt shows the CURRENT state (most recent observation)
 2. **History in Text:** Previous actions and their outcomes are described in TEXT in the `{action_history}` section
 3. **No Image History:** Past images are NOT stored or displayed (following Sokoban's multimodal pattern)
+4. **Text-Only Summaries:** For history, we store concise text summaries (score, state, component count) instead of full prompts with `<image>` tags
+
+### Implementation Detail:
+
+The `_build_text_only_obs()` method creates concise summaries for history:
+
+```python
+def _build_text_only_obs(self, obs_list, info_list):
+    """Build text-only observations for history storage (no <image> tags)."""
+    text_only_obs = []
+    for obs, info in zip(obs_list, info_list):
+        grid_array = self._grid_to_array(obs['grid'])
+        _, components = self.frame_processor.segment_frame(grid_array)
+        score = info.get('score', 0)
+        state = info.get('state', 'UNKNOWN')
+        
+        # Create concise summary without <image> tags
+        summary = f"Score: {score}, State: {state}, Components: {len(components)} interactive objects detected"
+        text_only_obs.append(summary)
+    return text_only_obs
+```
+
+This avoids the multimodal processing error where multiple `<image>` tags would require multiple image tensors.
 
 ### Example Prompt with History:
 
@@ -279,17 +302,21 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
 # HISTORY
 Prior to this step, you have already taken 2 step(s). 
 Below are the most recent 2 actions you took:
-[Observation 1: '... component context ...', Action 1: '<answer>(10, 20)</answer>']
-[Observation 2: '... component context ...', Action 2: '<answer>(15, 25)</answer>']
+[Observation 1: 'Score: 0, State: PLAYING, Components: 5 interactive objects detected', Action 1: '<answer>(10, 20)</answer>']
+[Observation 2: 'Score: 1, State: PLAYING, Components: 4 interactive objects detected', Action 2: '<answer>(15, 25)</answer>']
 
 # CURRENT STEP
 You are now at step 3.
 
 # CURRENT GRID:
-<image>    <-- Shows CURRENT state only
+<image>    <-- Shows CURRENT state only (the only actual image)
 
 # GAME STATE
-Current score: 5
+Current score: 2
+
+# INTERACTIVE COMPONENTS
+Component 1 (Interactive): Position (12, 15), Color: red
+Component 2 (Interactive): Position (20, 30), Color: blue
 ...
 ```
 
