@@ -219,6 +219,7 @@ pip3 install flash-attn==2.7.4.post1 --no-build-isolation
 pip3 install -e .
 
 pip3 install vllm==0.8.5
+pip3 install ray==2.49.0
 ```
 
 ## Install Supported Environments

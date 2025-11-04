@@ -15,6 +15,7 @@
 
 from typing import List, Tuple, Dict, Any
 import numpy as np
+import re
 from agent_system.environments.base import EnvironmentManagerBase, to_numpy
 from agent_system.memory import SimpleMemory
 from agent_system.utils import FrameProcessor
@@ -32,7 +33,22 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         self.initial_reset_done = False
         self.frame_processor = FrameProcessor()
         self.current_states = []
-        self.pre_text_obs = []  # Store text observations for history (like Sokoban)
+        
+        # Determine memory store mode once at initialization
+
+        self.memory_store_mode = self.config.env.memory_store_mode
+
+        
+        # Validate mode
+        if self.memory_store_mode not in ['response', 'component']:
+            raise ValueError(
+                f"Unknown memory_store_mode: '{self.memory_store_mode}'. "
+                f"Supported modes: ['response', 'component']"
+            )
+        
+        # Single variable for previous observations (stores only what's needed based on mode)
+        # Bridges the gap between successive step() calls for (observation, action) pairing
+        self.pre_obs = []  # Observations from previous step (format depends on memory_store_mode)
     
     def reset(self, kwargs):
         """Reset and handle initial RESET action for ARC-AGI."""
@@ -49,8 +65,20 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         observations = self._format_observations(obs_list, info_list, init=True)
         
         self.current_obs = obs_list
-        # Store text-only observations for history (without <image> tags)
-        self.pre_text_obs = self._build_text_only_obs(obs_list, info_list)
+        
+        # CRITICAL: Store initial observations to pair with first action
+        # Memory pattern: each entry is (observation_that_led_to_action, action_taken)
+        # Without storing initial obs here, the first step() call would have nothing to pair with first action
+        # Compute ONLY what's needed based on memory_store_mode (determined at init)
+        if self.memory_store_mode == 'response':
+            self.pre_obs = self._build_text_only_obs(obs_list, info_list)
+        elif self.memory_store_mode == 'component':
+            self.pre_obs = self._extract_component_contexts(obs_list)
+        else:
+            raise ValueError(
+                f"Unknown memory_store_mode: '{self.memory_store_mode}'. "
+                f"Supported modes: ['response', 'component']"
+            )
         
         self.current_states = [info['state'] for info in info_list]
         
@@ -72,13 +100,12 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         
         next_obs_list, reward_list, done_list, info_list = self.envs.step(actions, action_data_list)
         
-        # Store text observations and text actions for history (following Sokoban pattern)
-        # self.pre_text_obs contains text-only descriptions (no <image> tags) from previous step
-        # text_actions contains the text actions taken (e.g., "<answer>(4, 32)</answer>")
-        self.memory.store({
-            'text_obs': self.pre_text_obs,
-            'action': text_actions
-        })
+        # Store memory: pair (previous_observation, action_just_taken, validity_message)
+        # self.pre_obs was set in reset() or previous step()
+        # It contains the observation from BEFORE this action was taken
+        # text_actions contains the action that was just executed
+        # Compare previous and current observations to mark action validity
+        self._store_memory_based_on_mode(text_actions, self.pre_obs, self.current_obs, next_obs_list)
         
         for i, info in enumerate(info_list):
             info['is_action_valid'] = valids[i]
@@ -86,8 +113,21 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         next_observations = self._format_observations(next_obs_list, info_list)
         
         self.current_obs = next_obs_list
-        # Update pre_text_obs for next iteration - store text-only version without <image> tags
-        self.pre_text_obs = self._build_text_only_obs(next_obs_list, info_list)
+        
+        # CRITICAL: Update pre_obs for the NEXT step() call
+        # The next step() will store (current_obs, next_action)
+        # So we save current observation now to pair with next action later
+        # Flow: reset()->pre_obs1 | step1()->store(pre_obs1,act1)->pre_obs2 | step2()->store(pre_obs2,act2)
+        # Compute ONLY what's needed based on memory_store_mode
+        if self.memory_store_mode == 'response':
+            self.pre_obs = self._build_text_only_obs(next_obs_list, info_list)
+        elif self.memory_store_mode == 'component':  # component mode
+            self.pre_obs = self._extract_component_contexts(next_obs_list)
+        else:
+            raise ValueError(
+                f"Unknown memory_store_mode: '{self.memory_store_mode}'. "
+                f"Supported modes: ['response', 'component']"
+            )
         self.current_states = [info['state'] for info in info_list]
         
         rewards = to_numpy(reward_list)
@@ -123,9 +163,12 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         
         # Fetch history if not initial step and history_length > 0 (following Sokoban pattern)
         if not init and self.config.env.history_length > 0:
+            # Use obs_key based on memory_store_mode (determined at initialization)
+            obs_key = self._get_obs_key_for_mode()
+            
             memory_contexts, valid_lens = self.memory.fetch(
                 self.config.env.history_length,
-                obs_key="text_obs",
+                obs_key=obs_key,
                 action_key="action"
             )
         
@@ -142,9 +185,12 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             assert len(components) > 0, f"No components found for grid {grid_text}"
             component_context = self.frame_processor.build_component_context(components)
             
-            score = info.get('score', 0)
+            score = info['score']
             
-            template_name = self.config.env.get('arc_prompt_template', 'ARC_AGI_BASIC_TEMPLATE')
+            if hasattr(self.config.env, 'arc_prompt_template'):
+                template_name = self.config.env.arc_prompt_template
+            else:
+                template_name = 'ARC_AGI_BASIC_TEMPLATE'
             
             # Build prompt with or without history (following Sokoban pattern)
             if init or self.config.env.history_length <= 0:
@@ -191,8 +237,8 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             grid_array = self._grid_to_array(grid)
             _, components = self.frame_processor.segment_frame(grid_array)
             
-            score = info.get('score', 0)
-            state = info.get('state', 'UNKNOWN')
+            score = info['score']
+            state = info['state']
             
             # Create a concise text description without <image> tags
             summary = f"Score: {score}, State: {state}, Components: {len(components)} interactive objects detected"
@@ -230,14 +276,199 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         
         return "\n".join(text_lines)
     
+    def _extract_component_contexts(self, obs_list: List[Any]) -> List[str]:
+        """Extract component contexts from observations.
+        
+        Args:
+            obs_list: List of observations from the environment
+            
+        Returns:
+            List of component context strings for each environment
+        """
+        component_contexts = []
+        for obs in obs_list:
+            if isinstance(obs, dict) and 'grid' in obs:
+                grid = obs['grid']
+            else:
+                grid = obs
+            
+            grid_array = self._grid_to_array(grid)
+            _, components = self.frame_processor.segment_frame(grid_array)
+            component_context = self.frame_processor.build_component_context(components)
+            component_contexts.append(component_context)
+        
+        return component_contexts
+    
+    def _store_memory_based_on_mode(
+        self, 
+        text_actions: List[str], 
+        pre_obs: List[str],
+        pre_obs_list: List[Any],
+        current_obs_list: List[Any]
+    ):
+        """Store memory data based on configured memory_store_mode.
+        
+        Compares observations before and after actions to determine if the action
+        caused a valid state change (grid changed) or not (grid unchanged).
+        
+        Args:
+            text_actions: List of text actions taken by the agent
+            pre_obs: Observations from BEFORE the actions were taken
+                    (format depends on self.memory_store_mode set at initialization)
+            pre_obs_list: Full observation list from BEFORE actions (contains grids)
+            current_obs_list: Full observation list AFTER actions (contains grids)
+        """
+        obs_key = self._get_obs_key_for_mode()
+        
+        # Parse text actions to extract only coordinates from <answer> tags
+        parsed_actions = self._parse_actions(text_actions)
+        
+        # Compare observations to build validity messages (use parsed actions)
+        validity_messages = self._build_validity_messages(pre_obs_list, current_obs_list, parsed_actions)
+        
+        self.memory.store({
+            obs_key: pre_obs,
+            'action': parsed_actions,
+            'validity': validity_messages
+        })
+    
+    def _parse_actions(self, text_actions: List[str]) -> List[str]:
+        """Parse text actions to extract only coordinates from <answer> tags.
+        
+        Args:
+            text_actions: List of raw text actions (e.g., "<answer>(10, 20)</answer>")
+            
+        Returns:
+            List of parsed actions containing only coordinates (e.g., "(10, 20)")
+        """
+        parsed_actions = []
+        
+        for action in text_actions:
+            # Extract content between <answer> and </answer> tags
+            match = re.search(r'<answer>(.*?)</answer>', action, re.DOTALL)
+            if match:
+                # Extract the coordinate part
+                parsed_action = match.group(1).strip()
+            else:
+                # Fallback: if no <answer> tags found, use the original action
+                parsed_action = action.strip()
+            
+            parsed_actions.append(parsed_action)
+        
+        return parsed_actions
+    
+    def _build_validity_messages(
+        self, 
+        pre_obs_list: List[Any], 
+        current_obs_list: List[Any],
+        text_actions: List[str]
+    ) -> List[str]:
+        """Build validity messages by comparing observations before and after actions.
+        
+        Args:
+            pre_obs_list: Observations from BEFORE actions
+            current_obs_list: Observations AFTER actions
+            text_actions: Text actions that were taken
+            
+        Returns:
+            List of validity message strings for each environment
+        """
+        validity_messages = []
+        
+        for i, (pre_obs, current_obs, action) in enumerate(zip(pre_obs_list, current_obs_list, text_actions)):
+            # Extract grids from observations
+            pre_grid = self._extract_grid_from_obs(pre_obs)
+            current_grid = self._extract_grid_from_obs(current_obs)
+            
+            # Compare grids to determine if action was effective
+            grids_identical = self._are_grids_identical(pre_grid, current_grid)
+            
+            if grids_identical:
+                validity_msg = f"Action had no effect - the grid state remained unchanged after executing: {action}"
+            else:
+                validity_msg = f"Action was effective - the grid state changed after executing: {action}"
+            
+            validity_messages.append(validity_msg)
+        
+        return validity_messages
+    
+    def _extract_grid_from_obs(self, obs: Any) -> Any:
+        """Extract grid data from observation.
+        
+        Args:
+            obs: Observation (may be dict or direct grid)
+            
+        Returns:
+            Grid data
+        """
+        if isinstance(obs, dict) and 'grid' in obs:
+            grid = obs['grid']
+            # Return the latest grid (last element if it's a list)
+            if isinstance(grid, list) and len(grid) > 0:
+                return grid[-1]
+            return grid
+        return obs
+    
+    def _are_grids_identical(self, grid1: Any, grid2: Any) -> bool:
+        """Check if two grids are identical.
+        
+        Similar to are_grids_identical from prompt_configs.py
+        
+        Args:
+            grid1: First grid
+            grid2: Second grid
+            
+        Returns:
+            True if grids are identical, False otherwise
+        """
+        if grid1 is None or grid2 is None:
+            return False
+        
+        # Convert to comparable format
+        if hasattr(grid1, 'tolist'):
+            grid1_list = grid1.tolist()
+        else:
+            grid1_list = grid1
+            
+        if hasattr(grid2, 'tolist'):
+            grid2_list = grid2.tolist()
+        else:
+            grid2_list = grid2
+        
+        # Deep comparison
+        return grid1_list == grid2_list
+    
+    def _get_obs_key_for_mode(self) -> str:
+        """Get the observation key for memory storage/fetch based on mode.
+        
+        Returns:
+            The observation key to use for memory operations
+        """
+        if self.memory_store_mode == 'response':
+            return 'text_obs'
+        elif self.memory_store_mode == 'component':
+            return 'component_context'
+        else:
+            raise ValueError(
+                f"Unknown memory_store_mode: '{self.memory_store_mode}'. "
+                f"Supported modes: ['response', 'component']"
+            )
+    
     def _process_batch(self, batch_idx, total_batch_list, total_infos, success):
         """Process batch results for success metrics."""
         for i in reversed(range(len(total_batch_list[batch_idx]))):
             batch_item = total_batch_list[batch_idx][i]
-            if batch_item.get('active_masks', True):
+            if 'active_masks' in batch_item:
+                active = batch_item['active_masks']
+            else:
+                active = True
+            if active:
                 info = total_infos[batch_idx][i]
-                won_value = float(info.get('won', False))
+                if 'won' in info:
+                    won_value = float(info['won'])
+                else:
+                    won_value = 0.0
                 success['success_rate'].append(won_value)
-                success['final_score'].append(info.get('score', 0))
+                success['final_score'].append(info['score'])
                 return
 

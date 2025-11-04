@@ -670,10 +670,16 @@ def make_envs(config):
     elif "arc" in config.env.env_name.lower() or "arcagi" in config.env.env_name.lower():
         from agent_system.environments.env_package.arcagi import build_arc_envs, arc_agi_projection
         # Get mode separately since it's passed as positional argument
-        arc_mode = config.env.get('arc_mode', 'both')
-        env_kwargs = {
-            'game_id': config.env.get('game_id', 'lp85-d265526edbaa'),
-        }
+        arc_mode = config.env.arc_mode if 'arc_mode' in config.env else 'both'
+        game_id = config.env.game_id if 'game_id' in config.env else 'lp85-d265526edbaa'
+        
+        # Build env_kwargs with required fields
+        env_kwargs = {'game_id': game_id}
+        
+        # Add optional imitation learning parameters if present
+        if 'imitation_jsonl' in config.env:
+            env_kwargs['imitation_jsonl'] = config.env.imitation_jsonl
+            env_kwargs['imitation_reward'] = config.env.imitation_reward if 'imitation_reward' in config.env else 0.5
         _envs = build_arc_envs(
             seed=config.env.seed,
             env_num=config.data.train_batch_size,

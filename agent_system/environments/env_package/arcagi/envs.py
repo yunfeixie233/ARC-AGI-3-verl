@@ -80,7 +80,8 @@ class ARCEnv(BaseDiscreteActionEnv):
     INVALID_ACTION = -1
     PENALTY_FOR_INVALID = 0  # No penalty for now as requested
     
-    def __init__(self, mode='both', game_id=None, api_key=None, root_url=None, **kwargs):
+    def __init__(self, mode='both', game_id=None, api_key=None, root_url=None, 
+                 imitation_jsonl=None, imitation_reward=0.5, **kwargs):
         """
         Initialize ARC-AGI environment.
         
@@ -89,6 +90,8 @@ class ARCEnv(BaseDiscreteActionEnv):
             game_id: Specific game to play (e.g., 'lp85')
             api_key: API key for authentication
             root_url: API endpoint URL
+            imitation_jsonl: Path to JSONL file with expert demonstrations (optional)
+            imitation_reward: Reward value for matching expert actions (default: 0.5)
         """
         BaseDiscreteActionEnv.__init__(self)
         
@@ -99,6 +102,15 @@ class ARCEnv(BaseDiscreteActionEnv):
 
         root_url = "https://three.arcprize.org"
         self.root_url = root_url
+        
+        # Imitation learning parameters
+        self.imitation_jsonl = imitation_jsonl
+        self.imitation_reward = imitation_reward
+        self.imitation_data = []
+        
+        # Load imitation data if provided
+        if self.imitation_jsonl:
+            self._load_imitation_data()
         
         
         # Initialize API session
@@ -121,6 +133,98 @@ class ARCEnv(BaseDiscreteActionEnv):
         # Check server connectivity and get available games
         self._check_server_connection()
         self._fetch_available_games()
+    
+    def _load_imitation_data(self):
+        """Load expert demonstrations from JSONL file."""
+        import json
+        
+        if not os.path.exists(self.imitation_jsonl):
+            raise FileNotFoundError(f"Imitation JSONL file not found: {self.imitation_jsonl}")
+        
+        with open(self.imitation_jsonl, 'r') as f:
+            for line in f:
+                entry = json.loads(line)
+                data = entry['data']
+                if 'frame' in data:
+                    self.imitation_data.append({
+                        'frame': data['frame'][0],
+                        'action_input': data['action_input'],
+                        'game_id': data['game_id'],
+                        'score': data['score'],
+                        'state': data['state']
+                    })
+                    
+
+        
+        print(f"Loaded {len(self.imitation_data)} expert demonstration steps from {self.imitation_jsonl}")
+    
+    def _check_imitation_match(self, current_frame, action, action_data):
+        """
+        Check if current state and action match any expert demonstration.
+        
+        Args:
+            current_frame: Current game frame (2D grid)
+            action: Action ID
+            action_data: Action data dict (e.g., {'x': 10, 'y': 20} for ACTION6)
+        
+        Returns:
+            True if there's a match, False otherwise
+        """
+        if not self.imitation_data or action != 6:
+            return False
+        
+        # Extract x, y from action_data
+        if not action_data or 'x' not in action_data or 'y' not in action_data:
+            return False
+        
+        agent_x = action_data['x']
+        agent_y = action_data['y']
+        
+        # Compare with each expert demonstration
+        for expert_step in self.imitation_data:
+            # Check if frames match
+            expert_frame = expert_step['frame']
+            
+        
+            # Compare frames
+            if self._frames_equal(current_frame, expert_frame):
+                # Frames match, now check action
+                action_input = expert_step['action_input']
+                
+                # Check if action ID is 6
+                if action_input['id'] == 6:
+                    # Extract expert x, y coordinates
+                    expert_data = action_input['data']
+                    expert_x = expert_data['x']
+                    expert_y = expert_data['y']
+                    
+                    # Check if coordinates are within tolerance (hardcoded as 5)
+                    tolerance = 5
+                    x_diff = abs(expert_x - agent_x)
+                    y_diff = abs(expert_y - agent_y)
+                    
+                    if x_diff <= tolerance and y_diff <= tolerance:
+                        return True
+            
+        return False
+    
+    def _frames_equal(self, frame1, frame2):
+        """Check if two frames are equal. Raises error for malformed frames."""
+        assert frame1 is not None, "frame1 is None"
+        assert frame2 is not None, "frame2 is None"
+        
+        # Convert to numpy arrays
+        arr1 = np.array(frame1) 
+        arr2 = np.array(frame2) 
+
+
+        
+        # Frames must have same shape
+        assert arr1.shape == arr2.shape, f"Frame shape mismatch: {arr1.shape} vs {arr2.shape}"
+        assert arr1.size > 0, "Empty frame"
+        
+        # Numpy comparison is fast and handles all cases
+        return np.array_equal(arr1, arr2)
     
     def _check_server_connection(self):
         """Check if the ARC-AGI server is accessible."""
@@ -240,6 +344,16 @@ class ARCEnv(BaseDiscreteActionEnv):
         prev_frame = ARCFrameData.from_dict(self.current_frame)
         prev_score = prev_frame.score
         
+        # Check for imitation match: does (previous_state, action_taken) match expert demonstration?
+        # Note: Action has already been executed via API, but we check the state BEFORE it was applied
+        imitation_match = False
+        if self.imitation_jsonl:
+            previous_grid = self.current_frame["frame"]
+            # Handle 3D frame format
+            if len(previous_grid) > 0 and isinstance(previous_grid[0][0], list):
+                previous_grid = previous_grid[0]
+            imitation_match = self._check_imitation_match(previous_grid, action, action_data)
+        
         # Update state using FrameData pattern
         # Use FrameData pattern like the original agent code
         frame = ARCFrameData.from_dict(response_data)
@@ -254,6 +368,10 @@ class ARCEnv(BaseDiscreteActionEnv):
         # Calculate reward based on score increase
         reward = frame.score - prev_score
         
+        # Add imitation reward if there's a match
+        if imitation_match:
+            reward += self.imitation_reward
+        
         # Check if done
         done = frame.state in ["WIN", "GAME_OVER"]
         
@@ -267,7 +385,8 @@ class ARCEnv(BaseDiscreteActionEnv):
             "is_action_valid": True,
             "score": frame.score,
             "state": frame.state,
-            "score_change": frame.score - prev_score
+            "score_change": frame.score - prev_score,
+            "imitation_match": imitation_match
         }
         
         return obs, reward, done, info

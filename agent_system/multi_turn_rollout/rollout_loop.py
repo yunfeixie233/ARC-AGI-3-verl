@@ -195,7 +195,7 @@ class TrajectoryCollector:
             'obs_image': obs_image  # Store raw image for wandb logging
         })
 
-        if self.config.data.get('return_raw_chat', False):
+        if hasattr(self.config.data, 'return_raw_chat') and self.config.data.return_raw_chat:
             row_dict['raw_prompt'] = chat.tolist()
         
         return row_dict
@@ -678,7 +678,10 @@ class TrajectoryCollector:
         episode_lengths = np.zeros(batch_size, dtype=np.float32)
         episode_rewards = np.zeros(batch_size, dtype=np.float32)
         previous_text_action = None
-        max_retry_attempts = self.config.algorithm.get('max_rollout_retry_attempts', 1)
+        if hasattr(self.config.algorithm, 'max_rollout_retry_attempts'):
+            max_retry_attempts = self.config.algorithm.max_rollout_retry_attempts
+        else:
+            max_retry_attempts = 1
         
         # Trajectory collection loop
         for _step in range(self.config.env.max_steps):

@@ -90,9 +90,17 @@ class SimpleMemory(BaseMemory):
                 step_num = start_idx + j + 1
                 act = rec[action_key]
                 obs = rec[obs_key]
-                lines.append(
-                    f"[Observation {step_num}: '{obs}', Action {step_num}: '{act}']"
-                )
+                
+                # Include validity message if available
+                if 'validity' in rec:
+                    validity = rec['validity']
+                    lines.append(
+                        f"[Step {step_num} - Observation: '{obs}', Action: '{act}', Result: '{validity}']"
+                    )
+                else:
+                    lines.append(
+                        f"[Observation {step_num}: '{obs}', Action {step_num}: '{act}']"
+                    )
 
             memory_contexts.append("\n".join(lines))
             valid_lengths.append(valid_len)

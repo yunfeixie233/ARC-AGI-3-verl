@@ -80,10 +80,12 @@ python3 -m verl.trainer.main_ppo \
     algorithm.gigpo.mode=$mode \
     env.env_name=arc-agi-3 \
     env.seed=0 \
-    env.max_steps=50 \
+    env.max_steps=30 \
     env.rollout.n=$group_size \
     +env.arc_mode='both' \
     +env.arc_prompt_template='ARC_AGI_BASIC_TEMPLATE' \
+    +env.memory_store_mode='response' \
+    ++env.history_length=5 \
     env.game_id='ft09-b8377d4b7815' \
     env.resources_per_worker.num_cpus=$num_cpus_per_env_worker \
     trainer.critic_warmup=0 \
