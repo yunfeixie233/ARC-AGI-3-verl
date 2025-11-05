@@ -13,11 +13,12 @@ export VLLM_ATTENTION_BACKEND=XFORMERS
 
 num_cpus_per_env_worker=0.1 # The CPU resource allocated for each environment worker. If you want to use less CPU resources, you can decrease this value.
 
-# MODIFIED: Reduced to 8 parallel environments (one per GPU)
+# 8 parallel environments, 20 steps per rollout
 # With group_size=1: 8 tasks × 1 repetition = 8 parallel environments
+# Total samples = 8 × 1 × 20 = 160
 train_data_size=8
 val_data_size=8
-group_size=1  # MODIFIED: Reduced from 8 to 1 (no grouping)
+group_size=1  # No grouping (standard PPO)
 mode="mean_norm" # "mean_norm" or "mean_std_norm"
 
 python3 -m examples.data_preprocess.prepare \
@@ -45,9 +46,9 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.model.use_shm=True \
     actor_rollout_ref.actor.optim.lr=1e-6 \
     actor_rollout_ref.model.use_remove_padding=True \
-    actor_rollout_ref.actor.ppo_mini_batch_size=16 \
+    actor_rollout_ref.actor.ppo_mini_batch_size=32 \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
-    actor_rollout_ref.actor.use_kl_loss=False \
+    actor_rollout_ref.actor.use_kl_loss=True \
     actor_rollout_ref.actor.kl_loss_coef=0.01 \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
     actor_rollout_ref.actor.freeze_vision_tower=True \
@@ -84,6 +85,8 @@ python3 -m verl.trainer.main_ppo \
     +env.memory_store_mode='component' \
     ++env.history_length=5 \
     +env.enable_persistence=true \
+    +env.enable_no_progress_penalty=false \
+    +env.no_progress_penalty_value=-0.1 \
     env.game_id='vc33-6ae7bf49eea5' \
     env.resources_per_worker.num_cpus=$num_cpus_per_env_worker \
     trainer.critic_warmup=0 \

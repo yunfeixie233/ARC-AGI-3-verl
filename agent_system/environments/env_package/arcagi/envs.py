@@ -93,6 +93,8 @@ class ARCEnv(BaseDiscreteActionEnv):
             imitation_jsonl: Path to JSONL file with expert demonstrations (optional)
             imitation_reward: Reward value for matching expert actions (default: 0.5)
             persistence_enabled: If True, environments persist across training steps (default: False)
+            enable_no_progress_penalty: If True, apply penalty when score doesn't increase (default: False)
+            no_progress_penalty_value: Penalty value when score doesn't increase (default: -0.1)
         """
         BaseDiscreteActionEnv.__init__(self)
         
@@ -103,6 +105,10 @@ class ARCEnv(BaseDiscreteActionEnv):
         # Persistence support
         self.persistence_enabled = kwargs.get('persistence_enabled', False)
         self.first_reset_done = False
+        
+        # No progress penalty support
+        self.enable_no_progress_penalty = kwargs.get('enable_no_progress_penalty', False)
+        self.no_progress_penalty_value = kwargs.get('no_progress_penalty_value', -0.1)
         # Use production server as default, like in the official docs
 
         root_url = "https://three.arcprize.org"
@@ -398,6 +404,10 @@ class ARCEnv(BaseDiscreteActionEnv):
         # Calculate reward based on score increase
         reward = frame.score - prev_score
         
+        # Apply no progress penalty if enabled and score didn't increase
+        if self.enable_no_progress_penalty and reward == 0:
+            reward += self.no_progress_penalty_value
+        
         # Add imitation reward if there's a match
         if imitation_match:
             reward += self.imitation_reward
@@ -409,14 +419,18 @@ class ARCEnv(BaseDiscreteActionEnv):
         obs = self.render(self.mode)
         
         # Build info
+        score_change = frame.score - prev_score
+        no_progress_penalty_applied = self.enable_no_progress_penalty and score_change == 0
+        
         info = {
             "action_is_effective": True,
             "won": frame.state == "WIN",
             "is_action_valid": True,
             "score": frame.score,
             "state": frame.state,
-            "score_change": frame.score - prev_score,
-            "imitation_match": imitation_match
+            "score_change": score_change,
+            "imitation_match": imitation_match,
+            "no_progress_penalty_applied": no_progress_penalty_applied
         }
         
         return obs, reward, done, info

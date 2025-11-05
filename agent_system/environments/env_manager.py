@@ -685,6 +685,12 @@ def make_envs(config):
         if 'enable_persistence' in config.env:
             env_kwargs['persistence_enabled'] = config.env.enable_persistence
         
+        # Add no progress penalty support if enabled
+        if 'enable_no_progress_penalty' in config.env:
+            env_kwargs['enable_no_progress_penalty'] = config.env.enable_no_progress_penalty
+            if 'no_progress_penalty_value' in config.env:
+                env_kwargs['no_progress_penalty_value'] = config.env.no_progress_penalty_value
+        
         # Build training environments with persistence support
         _envs = build_arc_envs(
             seed=config.env.seed,
