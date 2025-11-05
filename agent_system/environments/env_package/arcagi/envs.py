@@ -238,7 +238,7 @@ class ARCEnv(BaseDiscreteActionEnv):
         # Numpy comparison is fast and handles all cases
         return np.array_equal(arr1, arr2)
     
-    def _retry_api_call(self, func, max_retries=5, initial_delay=1.0):
+    def _retry_api_call(self, func, max_retries=10, initial_delay=1.0):
         """
         Retry API call with exponential backoff.
         
