@@ -1,0 +1,338 @@
+# Copyright 2025 Nanyang Technological University (NTU), Singapore
+# and the verl-agent (GiGPO) team.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import time
+import random
+import logging
+import numpy as np
+from dataclasses import dataclass, field
+from typing import List, Dict, Tuple, Optional, Any
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ActionRecord:
+    """Single action executed by an environment."""
+    text_action: str
+    action_id: int
+    action_data: Dict
+    score_before: int
+    score_after: int
+    state_after: str
+    step_idx: int
+    training_step: int
+    timestamp: float = field(default_factory=time.time)
+
+
+@dataclass
+class SyncRecord:
+    """Record of a synchronization event."""
+    training_step: int
+    target_env_id: int
+    source_env_id: int
+    score_before: int
+    score_after: int
+    expected_score: int
+    expected_state: str
+    success: bool
+    replay_steps: int
+    timestamp: float = field(default_factory=time.time)
+
+
+class EnvironmentSynchronizer:
+    """
+    Tracks action sequences and manages environment synchronization.
+    
+    Enables underperforming environments to sync to high-performing ones
+    by replaying action sequences.
+    """
+    
+    def __init__(self, num_envs: int, config):
+        """
+        Initialize synchronizer for tracking and syncing environments.
+        
+        Args:
+            num_envs: Number of parallel environments
+            config: Configuration with sync parameters
+        """
+        self.num_envs = num_envs
+        self.config = config
+        
+        # Track action sequences per environment
+        self._action_sequences = {i: [] for i in range(num_envs)}
+        
+        # Track current scores and states
+        self._current_scores = {i: 0 for i in range(num_envs)}
+        self._current_states = {i: "NOT_PLAYED" for i in range(num_envs)}
+        
+        # Track which environments were synced
+        self._sync_history = []
+    
+    def record_action(
+        self,
+        env_id: int,
+        text_action: str,
+        action_id: int,
+        action_data: Dict,
+        score_before: int,
+        score_after: int,
+        state_after: str,
+        training_step: int,
+        step_idx: int
+    ):
+        """
+        Record an action executed by an environment.
+        
+        Args:
+            env_id: Environment index
+            text_action: Raw text action
+            action_id: Projected action ID
+            action_data: Projected action data
+            score_before: Score before action
+            score_after: Score after action
+            state_after: Game state after action
+            training_step: Current training step
+            step_idx: Step index within rollout
+        """
+        action_record = ActionRecord(
+            text_action=text_action,
+            action_id=action_id,
+            action_data=action_data,
+            score_before=score_before,
+            score_after=score_after,
+            state_after=state_after,
+            step_idx=step_idx,
+            training_step=training_step
+        )
+        self._action_sequences[env_id].append(action_record)
+    
+    def update_score(self, env_id: int, score: int, state: str):
+        """
+        Update current score and state for an environment.
+        
+        Args:
+            env_id: Environment index
+            score: Current score
+            state: Current game state
+        """
+        self._current_scores[env_id] = score
+        self._current_states[env_id] = state
+    
+    def get_action_sequence(self, env_id: int) -> List[ActionRecord]:
+        """
+        Get full action sequence for an environment.
+        
+        Args:
+            env_id: Environment index
+            
+        Returns:
+            List of ActionRecord for this environment
+        """
+        return self._action_sequences.get(env_id, [])
+    
+    def get_score(self, env_id: int) -> int:
+        """Get current score for an environment."""
+        return self._current_scores.get(env_id, 0)
+    
+    def get_state(self, env_id: int) -> str:
+        """Get current state for an environment."""
+        return self._current_states.get(env_id, "NOT_PLAYED")
+    
+    def evaluate_sync_policy(
+        self,
+        sync_score_gap: int,
+        sync_strategy: str = 'random'
+    ) -> Dict[int, int]:
+        """
+        Determine which environments should be synchronized and to which targets.
+        
+        Args:
+            sync_score_gap: Score difference threshold for triggering sync
+            sync_strategy: 'random', 'best_only', 'round_robin'
+        
+        Returns:
+            Dict mapping {target_env_id: source_env_id}
+        """
+        scores = {env_id: self._current_scores[env_id] for env_id in range(self.num_envs)}
+        
+        if len(scores) == 0:
+            return {}
+        
+        max_score = max(scores.values())
+        
+        high_performers = [env_id for env_id, score in scores.items() if score == max_score]
+        
+        underperformers = [
+            env_id for env_id, score in scores.items() 
+            if (max_score - score) >= sync_score_gap
+        ]
+        
+        if len(underperformers) == 0 or len(high_performers) == 0:
+            return {}
+        
+        sync_mapping = {}
+        if sync_strategy == 'random':
+            for target_id in underperformers:
+                source_id = random.choice(high_performers)
+                sync_mapping[target_id] = source_id
+        elif sync_strategy == 'best_only':
+            best_id = high_performers[0]
+            for target_id in underperformers:
+                sync_mapping[target_id] = best_id
+        elif sync_strategy == 'round_robin':
+            for i, target_id in enumerate(underperformers):
+                source_id = high_performers[i % len(high_performers)]
+                sync_mapping[target_id] = source_id
+        else:
+            raise ValueError(f"Unknown sync_strategy: {sync_strategy}")
+        
+        return sync_mapping
+    
+    def execute_sync(
+        self,
+        sync_mapping: Dict[int, int],
+        env_manager,
+        training_step: int
+    ):
+        """
+        Execute synchronization for all mapped environments.
+        
+        Args:
+            sync_mapping: Dict mapping {target_env_id: source_env_id}
+            env_manager: ARCEnvironmentManager instance
+            training_step: Current training step
+        """
+        for target_id, source_id in sync_mapping.items():
+            logger.info(f"Syncing env {target_id} (score {self._current_scores[target_id]}) to env {source_id} (score {self._current_scores[source_id]})")
+            
+            self._synchronize_single_env(
+                target_env_id=target_id,
+                source_env_id=source_id,
+                env_manager=env_manager,
+                training_step=training_step
+            )
+    
+    def _synchronize_single_env(
+        self,
+        target_env_id: int,
+        source_env_id: int,
+        env_manager,
+        training_step: int
+    ):
+        """
+        Synchronize a single environment to match source environment's state.
+        
+        Process:
+        1. Reset target environment API to initial state
+        2. Replay source's actions to sync API state (score/state must match)
+        3. Clear memory built during replay (may be non-deterministic)
+        4. Copy memory directly from source (guaranteed identical)
+        5. Keep observations from replay (match target's actual API state)
+        6. Verify memory is identical
+        
+        This ensures:
+        - API state: Synced via replay (target's API matches source's API)
+        - Memory: Synced via direct copy (guaranteed identical)
+        - Observations: From target's API (consistency with target's actual state)
+        
+        We do NOT copy observations from source because those came from source's API.
+        Target's observations (from replay) correctly represent target's API state.
+        
+        Args:
+            target_env_id: Environment to update
+            source_env_id: Environment to copy from
+            env_manager: ARCEnvironmentManager instance
+            training_step: Current training step
+        """
+        source_sequence = self._action_sequences[source_env_id]
+        expected_score = self._current_scores[source_env_id]
+        expected_state = self._current_states[source_env_id]
+        source_memory_length = env_manager.memory.get_memory_length(source_env_id)
+        
+        logger.info(
+            f"Syncing env {target_env_id} to env {source_env_id}: "
+            f"replaying {len(source_sequence)} actions, then copying {source_memory_length} memory entries"
+        )
+        
+        env_manager.reset_single_env(target_env_id)
+        env_manager.memory.clear_single_env(target_env_id)
+        
+        final_score, final_state = env_manager.replay_actions_on_env(
+            target_env_id, source_sequence
+        )
+        
+        assert final_score == expected_score, (
+            f"API sync failed for env {target_env_id}: "
+            f"expected score {expected_score}, got {final_score}"
+        )
+        assert final_state == expected_state, (
+            f"API sync failed for env {target_env_id}: "
+            f"expected state {expected_state}, got {final_state}"
+        )
+        
+        env_manager.memory.clear_single_env(target_env_id)
+        
+        env_manager.copy_env_state(source_env_id, target_env_id)
+        
+        memory_identical = env_manager.memory.verify_memory_identical(source_env_id, target_env_id)
+        assert memory_identical, (
+            f"Memory verification failed: "
+            f"env {target_env_id} memory is not identical to env {source_env_id}"
+        )
+        
+        target_memory_length = env_manager.memory.get_memory_length(target_env_id)
+        assert target_memory_length == source_memory_length, (
+            f"Memory length mismatch: source={source_memory_length}, target={target_memory_length}"
+        )
+        
+        target_current_state = env_manager.current_states[target_env_id]
+        source_current_state = env_manager.current_states[source_env_id]
+        assert target_current_state == source_current_state, (
+            f"current_states mismatch: target={target_current_state}, source={source_current_state}"
+        )
+        
+        if env_manager.previous_info_list and len(env_manager.previous_info_list) > target_env_id:
+            target_info = env_manager.previous_info_list[target_env_id]
+            source_info = env_manager.previous_info_list[source_env_id]
+            assert target_info['score'] == source_info['score'], (
+                f"previous_info_list score mismatch: target={target_info['score']}, source={source_info['score']}"
+            )
+            assert target_info['state'] == source_info['state'], (
+                f"previous_info_list state mismatch: target={target_info['state']}, source={source_info['state']}"
+            )
+        
+        logger.info(
+            f"Sync successful: env {target_env_id} verified identical to env {source_env_id} - "
+            f"score={final_score}, state={final_state}, memory_length={target_memory_length}"
+        )
+        
+        self._current_scores[target_env_id] = final_score
+        self._current_states[target_env_id] = final_state
+        self._action_sequences[target_env_id] = source_sequence.copy()
+        
+        sync_record = SyncRecord(
+            training_step=training_step,
+            target_env_id=target_env_id,
+            source_env_id=source_env_id,
+            score_before=self._current_scores[target_env_id],
+            score_after=final_score,
+            expected_score=expected_score,
+            expected_state=expected_state,
+            success=True,
+            replay_steps=len(source_sequence)
+        )
+        self._sync_history.append(sync_record)
+

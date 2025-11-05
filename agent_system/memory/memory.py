@@ -55,6 +55,26 @@ class SimpleMemory(BaseMemory):
 
         for env_idx in range(self.batch_size):
             self._data[env_idx].append({k: record[k][env_idx] for k in self.keys})
+    
+    def store_single(self, env_id: int, record: Dict[str, Any]):
+        """
+        Store a single record for a specific environment.
+        
+        Used during synchronization when replaying actions on a single environment.
+        
+        Args:
+            env_id: Environment index to store data for
+            record: Dictionary where each key maps to a single value (not a list)
+        """
+        if self._data is None:
+            raise ValueError("Memory not initialized. Call reset() first.")
+        if env_id >= len(self._data):
+            raise ValueError(f"env_id {env_id} out of range (batch_size: {len(self._data)})")
+        
+        if self.keys is None:
+            self.keys = list(record.keys())
+        
+        self._data[env_id].append(record)
 
     def fetch(
         self,
@@ -107,6 +127,88 @@ class SimpleMemory(BaseMemory):
             valid_lengths.append(valid_len)
 
         return memory_contexts, valid_lengths
+    
+    def clear_single_env(self, env_id: int):
+        """
+        Clear memory for a specific environment.
+        
+        Used during synchronization to clear target environment's memory
+        before replaying source environment's actions.
+        
+        Args:
+            env_id: Environment index to clear
+        """
+        if self._data is None:
+            raise ValueError("Memory not initialized. Call reset() first.")
+        if env_id >= len(self._data):
+            raise ValueError(f"env_id {env_id} out of range (batch_size: {len(self._data)})")
+        self._data[env_id] = []
+    
+    def copy_memory(self, source_env_id: int, target_env_id: int):
+        """
+        Copy memory from source environment to target environment.
+        
+        Used during synchronization to ensure target environment has
+        identical memory to source environment.
+        
+        Args:
+            source_env_id: Environment index to copy from
+            target_env_id: Environment index to copy to
+        """
+        if self._data is None:
+            raise ValueError("Memory not initialized. Call reset() first.")
+        if source_env_id >= len(self._data):
+            raise ValueError(f"source_env_id {source_env_id} out of range (batch_size: {len(self._data)})")
+        if target_env_id >= len(self._data):
+            raise ValueError(f"target_env_id {target_env_id} out of range (batch_size: {len(self._data)})")
+        
+        import copy
+        self._data[target_env_id] = copy.deepcopy(self._data[source_env_id])
+    
+    def verify_memory_identical(self, env_id_a: int, env_id_b: int) -> bool:
+        """
+        Verify that two environments have identical memory.
+        
+        Args:
+            env_id_a: First environment index
+            env_id_b: Second environment index
+            
+        Returns:
+            True if memories are identical, False otherwise
+        """
+        if self._data is None:
+            raise ValueError("Memory not initialized. Call reset() first.")
+        if env_id_a >= len(self._data) or env_id_b >= len(self._data):
+            raise ValueError(f"Environment IDs out of range")
+        
+        memory_a = self._data[env_id_a]
+        memory_b = self._data[env_id_b]
+        
+        if len(memory_a) != len(memory_b):
+            return False
+        
+        for step_a, step_b in zip(memory_a, memory_b):
+            if step_a != step_b:
+                return False
+        
+        return True
+    
+    def get_memory_length(self, env_id: int) -> int:
+        """
+        Get the number of memory entries for a specific environment.
+        
+        Args:
+            env_id: Environment index
+            
+        Returns:
+            Number of memory entries
+        """
+        if self._data is None:
+            raise ValueError("Memory not initialized. Call reset() first.")
+        if env_id >= len(self._data):
+            raise ValueError(f"env_id {env_id} out of range (batch_size: {len(self._data)})")
+        
+        return len(self._data[env_id])
     
 
 class SearchMemory(BaseMemory):

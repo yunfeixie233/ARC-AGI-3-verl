@@ -9,6 +9,7 @@ from io import BytesIO
 from typing import List, Tuple, Dict, Any, Optional
 import gym
 import ray
+import time
 from agent_system.environments.env_package.sokoban.sokoban.base import BaseDiscreteActionEnv
 from dataclasses import dataclass, field
 
@@ -237,18 +238,53 @@ class ARCEnv(BaseDiscreteActionEnv):
         # Numpy comparison is fast and handles all cases
         return np.array_equal(arr1, arr2)
     
+    def _retry_api_call(self, func, max_retries=5, initial_delay=1.0):
+        """
+        Retry API call with exponential backoff.
+        
+        Args:
+            func: Function to call (should return requests.Response)
+            max_retries: Maximum number of retry attempts
+            initial_delay: Initial delay in seconds between retries
+            
+        Returns:
+            Response object from successful call
+            
+        Raises:
+            RuntimeError: If all retries are exhausted
+        """
+        delay = initial_delay
+        last_exception = None
+        
+        for attempt in range(max_retries):
+            response = func()
+            
+            if response.status_code == 200:
+                return response
+            
+            last_exception = RuntimeError(
+                f"API call failed (attempt {attempt + 1}/{max_retries}): "
+                f"{response.status_code} - {response.text}"
+            )
+            
+            if attempt < max_retries - 1:
+                time.sleep(delay)
+                delay *= 2
+        
+        raise last_exception
+    
     def _check_server_connection(self):
         """Check if the ARC-AGI server is accessible."""
-        r = self.session.get(f"{self.root_url}/api/games", timeout=5)
-        if r.status_code != 200:
-            raise RuntimeError(f"Failed to connect to ARC-AGI server: {r.status_code} - {r.text}")
+        r = self._retry_api_call(
+            lambda: self.session.get(f"{self.root_url}/api/games", timeout=5)
+        )
         return r.status_code == 200
     
     def _fetch_available_games(self):
         """Fetch list of available games from API."""
-        r = self.session.get(f"{self.root_url}/api/games", timeout=10)
-        if r.status_code != 200:
-            raise RuntimeError(f"Failed to fetch available games: {r.status_code} - {r.text}")
+        r = self._retry_api_call(
+            lambda: self.session.get(f"{self.root_url}/api/games", timeout=10)
+        )
         games_data = r.json()
         self.available_games = [g["game_id"] for g in games_data]
     
@@ -289,14 +325,13 @@ class ARCEnv(BaseDiscreteActionEnv):
             "card_id": self.card_id
         }
         
-        response = self.session.post(
-            f"{self.root_url}/api/cmd/RESET",
-            json=reset_data,
-            timeout=10
+        response = self._retry_api_call(
+            lambda: self.session.post(
+                f"{self.root_url}/api/cmd/RESET",
+                json=reset_data,
+                timeout=10
+            )
         )
-        
-        if response.status_code != 200:
-            raise RuntimeError(f"RESET failed: {response.status_code} - {response.text}")
         
         response_data = response.json()
         # Use FrameData pattern like the original agent code
@@ -327,14 +362,13 @@ class ARCEnv(BaseDiscreteActionEnv):
         """Open a new scorecard session."""
         json_data = {"tags": ["arcenv", "test"]}
         
-        r = self.session.post(
-            f"{self.root_url}/api/scorecard/open",
-            json=json_data,
-            timeout=10
+        r = self._retry_api_call(
+            lambda: self.session.post(
+                f"{self.root_url}/api/scorecard/open",
+                json=json_data,
+                timeout=10
+            )
         )
-        
-        if r.status_code != 200:
-            raise RuntimeError(f"Failed to open scorecard: {r.status_code} - {r.text}")
         
         response_data = r.json()
         return response_data["card_id"]
@@ -363,16 +397,14 @@ class ARCEnv(BaseDiscreteActionEnv):
         if action_data:
             request_data.update(action_data)
         
-        # Execute action
-        response = self.session.post(
-            f"{self.root_url}/api/cmd/{action_name}",
-            json=request_data,
-            timeout=10
+        # Execute action with retry
+        response = self._retry_api_call(
+            lambda: self.session.post(
+                f"{self.root_url}/api/cmd/{action_name}",
+                json=request_data,
+                timeout=10
+            )
         )
-        
-        # Check for errors
-        if response.status_code != 200:
-            raise RuntimeError(f"Action {action_name} failed: {response.status_code} - {response.text}")
         
         response_data = response.json()
         
@@ -538,6 +570,20 @@ class ARCEnv(BaseDiscreteActionEnv):
         frame = ARCFrameData.from_dict(self.current_frame)
         return frame.state in ["WIN", "GAME_OVER"]
     
+    def get_current_score(self) -> int:
+        """Get current score without modifying state."""
+        if self.current_frame is None:
+            return 0
+        frame = ARCFrameData.from_dict(self.current_frame)
+        return frame.score
+    
+    def get_current_state(self) -> str:
+        """Get current game state without modifying state."""
+        if self.current_frame is None:
+            return "NOT_PLAYED"
+        frame = ARCFrameData.from_dict(self.current_frame)
+        return frame.state
+    
     def copy(self):
         """Create a copy of the environment (not fully supported for API-based env)."""
         raise NotImplementedError("Copying API-based environment is not supported")
@@ -701,6 +747,48 @@ class ARCMultiProcessEnv(gym.Env):
                 futures.append(future)
             results = ray.get(futures)
             return results
+    
+    def reset_single_env(self, env_id: int) -> Tuple[Any, Dict]:
+        """
+        Reset a specific environment.
+        
+        Args:
+            env_id: Environment index to reset
+            
+        Returns:
+            (obs, info) for the reset environment
+        """
+        if env_id >= self.num_processes:
+            raise ValueError(f"env_id {env_id} out of range (max: {self.num_processes - 1})")
+        
+        seed = 0
+        future = self.workers[env_id].reset.remote(seed, skip_reset=False)
+        obs, info = ray.get(future)
+        return obs, info
+    
+    def step_single_env(
+        self,
+        env_id: int,
+        action: int,
+        action_data: Optional[Dict[str, Any]]
+    ) -> Tuple[Any, float, bool, Dict]:
+        """
+        Execute action on a specific environment.
+        
+        Args:
+            env_id: Environment index
+            action: Action ID
+            action_data: Action data dict
+            
+        Returns:
+            (obs, reward, done, info) for the stepped environment
+        """
+        if env_id >= self.num_processes:
+            raise ValueError(f"env_id {env_id} out of range (max: {self.num_processes - 1})")
+        
+        future = self.workers[env_id].step.remote(action, action_data)
+        obs, reward, done, info = ray.get(future)
+        return obs, reward, done, info
     
     def close(self):
         """Close all Ray actors"""

@@ -15,6 +15,7 @@
 Note that we don't combine the main with ray_trainer as ray_trainer is used by other main.
 """
 
+import logging
 import os
 
 import hydra
@@ -22,6 +23,8 @@ import ray
 
 from verl.trainer.ppo.ray_trainer import RayPPOTrainer
 from verl.trainer.ppo.reward import load_reward_manager
+
+logger = logging.getLogger(__file__)
 
 
 @hydra.main(config_path="config", config_name="ppo_trainer", version_base=None)
@@ -150,6 +153,17 @@ class TaskRunner:
 
         from agent_system.multi_turn_rollout import TrajectoryCollector
         traj_collector = TrajectoryCollector(config=config, tokenizer=tokenizer, processor=processor)
+        
+        # Initialize synchronizer if enabled
+        if config.env.get('enable_sync', False):
+            if not config.env.get('enable_persistence', False):
+                raise ValueError("enable_sync=True requires enable_persistence=True")
+            
+            from agent_system.environments.synchronizer import EnvironmentSynchronizer
+            num_train_envs = config.data.train_batch_size * config.env.rollout.n
+            synchronizer = EnvironmentSynchronizer(num_envs=num_train_envs, config=config)
+            envs.synchronizer = synchronizer
+            print(f"Environment synchronization enabled for {num_train_envs} training environments")
 
         from verl.utils.dataset.rl_dataset import collate_fn
 

@@ -53,6 +53,11 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         # Persistence support
         self.persistence_enabled = self.config.env.get('enable_persistence', False)
         self.first_reset_done = False
+        
+        # Synchronization support
+        self.synchronizer = None
+        self.previous_info_list = []
+        self.current_training_step = 0
     
     def reset(self, kwargs):
         """Reset and handle initial RESET action for ARC-AGI.
@@ -99,6 +104,9 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         
         self.current_states = [info['state'] for info in info_list]
         
+        # Track info for synchronizer (need previous info for score_before tracking)
+        self.previous_info_list = info_list
+        
         # Mark that first reset is complete
         self.first_reset_done = True
         
@@ -111,6 +119,9 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         and if so, sends RESET action instead of using LLM-generated action.
         """
         actions, valids, action_data_list = self.projection_f(text_actions)
+        
+        # Get scores before stepping (for synchronizer)
+        scores_before = [info['score'] for info in self.previous_info_list] if self.previous_info_list else [0] * len(text_actions)
         
         for i in range(len(actions)):
             if self.current_states[i] in ['NOT_PLAYED', 'GAME_OVER']:
@@ -126,6 +137,21 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         # text_actions contains the action that was just executed
         # Compare previous and current observations to mark action validity
         self._store_memory_based_on_mode(text_actions, self.pre_obs, self.current_obs, next_obs_list)
+        
+        # Record actions to synchronizer if enabled
+        if self.synchronizer is not None:
+            for i in range(len(text_actions)):
+                self.synchronizer.record_action(
+                    env_id=i,
+                    text_action=text_actions[i],
+                    action_id=actions[i],
+                    action_data=action_data_list[i],
+                    score_before=scores_before[i],
+                    score_after=info_list[i]['score'],
+                    state_after=info_list[i]['state'],
+                    training_step=self.current_training_step,
+                    step_idx=len(self.memory[i]) if self.memory._data else 0
+                )
         
         for i, info in enumerate(info_list):
             info['is_action_valid'] = valids[i]
@@ -149,6 +175,9 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
                 f"Supported modes: ['response', 'component']"
             )
         self.current_states = [info['state'] for info in info_list]
+        
+        # Update previous_info_list for next step
+        self.previous_info_list = info_list
         
         rewards = to_numpy(reward_list)
         dones = to_numpy(done_list)
@@ -324,7 +353,8 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         text_actions: List[str], 
         pre_obs: List[str],
         pre_obs_list: List[Any],
-        current_obs_list: List[Any]
+        current_obs_list: List[Any],
+        env_id: int = None
     ):
         """Store memory data based on configured memory_store_mode.
         
@@ -337,6 +367,7 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
                     (format depends on self.memory_store_mode set at initialization)
             pre_obs_list: Full observation list from BEFORE actions (contains grids)
             current_obs_list: Full observation list AFTER actions (contains grids)
+            env_id: If specified, store only for this environment (single-env mode for sync)
         """
         obs_key = self._get_obs_key_for_mode()
         
@@ -346,11 +377,18 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         # Compare observations to build validity messages (use parsed actions)
         validity_messages = self._build_validity_messages(pre_obs_list, current_obs_list, parsed_actions)
         
-        self.memory.store({
-            obs_key: pre_obs,
-            'action': parsed_actions,
-            'validity': validity_messages
-        })
+        if env_id is not None:
+            self.memory.store_single(env_id, {
+                obs_key: pre_obs[0],
+                'action': parsed_actions[0],
+                'validity': validity_messages[0]
+            })
+        else:
+            self.memory.store({
+                obs_key: pre_obs,
+                'action': parsed_actions,
+                'validity': validity_messages
+            })
     
     def _parse_actions(self, text_actions: List[str]) -> List[str]:
         """Parse text actions to extract only coordinates from <answer> tags.
@@ -484,6 +522,142 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
                 active = True
             if active:
                 info = total_infos[batch_idx][i]
+                won_value = float(info.get('won', False))
+                success['success_rate'].append(won_value)
                 success['final_score_this_traj'].append(info['score'])
                 return
+    
+    def reset_single_env(self, env_id: int) -> Tuple[Any, Dict]:
+        """
+        Reset a single environment (for synchronization).
+        
+        Args:
+            env_id: Environment index to reset
+            
+        Returns:
+            (obs, info) for the reset environment
+        """
+        obs, info = self.envs.reset_single_env(env_id)
+        
+        self.current_obs[env_id] = obs
+        self.current_states[env_id] = info['state']
+        self.previous_info_list[env_id] = info
+        
+        if self.memory_store_mode == 'response':
+            self.pre_obs[env_id] = self._build_text_only_obs([obs], [info])[0]
+        elif self.memory_store_mode == 'component':
+            self.pre_obs[env_id] = self._extract_component_contexts([obs])[0]
+        
+        return obs, info
+    
+    def step_single_env_with_memory(
+        self,
+        env_id: int,
+        text_action: str
+    ) -> Tuple[Any, float, bool, Dict]:
+        """
+        Execute action on single environment and record to memory.
+        
+        This is used during synchronization replay to ensure memory is
+        properly recorded just like in normal step().
+        
+        Args:
+            env_id: Environment index
+            text_action: Text action to execute
+            
+        Returns:
+            (obs, reward, done, info)
+        """
+        actions, valids, action_data_list = self.projection_f([text_action])
+        
+        action = actions[0]
+        action_data = action_data_list[0]
+        
+        score_before = self.previous_info_list[env_id]['score'] if self.previous_info_list and len(self.previous_info_list) > env_id else 0
+        
+        obs, reward, done, info = self.envs.step_single_env(env_id, action, action_data)
+        
+        pre_obs_single = [self.pre_obs[env_id]]
+        current_obs_single = [self.current_obs[env_id]]
+        next_obs_single = [obs]
+        text_actions_single = [text_action]
+        
+        self._store_memory_based_on_mode(
+            text_actions_single, pre_obs_single, current_obs_single, next_obs_single,
+            env_id=env_id
+        )
+        
+        if self.synchronizer is not None:
+            self.synchronizer.record_action(
+                env_id=env_id,
+                text_action=text_action,
+                action_id=action,
+                action_data=action_data,
+                score_before=score_before,
+                score_after=info['score'],
+                state_after=info['state'],
+                training_step=self.current_training_step,
+                step_idx=len(self.memory[env_id]) if self.memory._data else 0
+            )
+        
+        if self.memory_store_mode == 'response':
+            self.pre_obs[env_id] = self._build_text_only_obs([obs], [info])[0]
+        elif self.memory_store_mode == 'component':
+            self.pre_obs[env_id] = self._extract_component_contexts([obs])[0]
+        
+        self.current_obs[env_id] = obs
+        self.current_states[env_id] = info['state']
+        self.previous_info_list[env_id] = info
+        
+        return obs, reward, done, info
+    
+    def replay_actions_on_env(
+        self,
+        env_id: int,
+        action_sequence: List
+    ) -> Tuple[int, str]:
+        """
+        Replay a sequence of actions on a specific environment.
+        
+        Args:
+            env_id: Environment index
+            action_sequence: List of ActionRecord to replay
+            
+        Returns:
+            (final_score, final_state)
+        """
+        final_score = 0
+        final_state = "NOT_PLAYED"
+        
+        for action_record in action_sequence:
+            obs, reward, done, info = self.step_single_env_with_memory(
+                env_id=env_id,
+                text_action=action_record.text_action
+            )
+            final_score = info['score']
+            final_state = info['state']
+        
+        return final_score, final_state
+    
+    def copy_env_state(self, source_env_id: int, target_env_id: int):
+        """
+        Copy memory from source environment to target environment.
+        
+        Only copies memory (action history). Does NOT copy observations or other state
+        variables because those should match the target's actual API state after replay.
+        
+        After replay:
+        - Target's API state matches source (verified by score/state)
+        - Target's observations come from target's API (correct)
+        - Target's memory should match source's memory (copied here)
+        
+        This ensures:
+        - Memory is identical (user requirement)
+        - Observations match target's API state (consistency)
+        
+        Args:
+            source_env_id: Environment index to copy from
+            target_env_id: Environment index to copy to
+        """
+        self.memory.copy_memory(source_env_id, target_env_id)
 

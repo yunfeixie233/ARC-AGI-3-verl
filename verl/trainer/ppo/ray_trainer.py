@@ -1010,6 +1010,33 @@ class RayPPOTrainer:
         batch.reorder(global_idx)
         global_balance_stats = log_seqlen_unbalance(seqlen_list=global_seqlen_lst, partitions=global_partition_lst, prefix=logging_prefix)
         metrics.update(global_balance_stats)
+    
+    def _execute_synchronization(self):
+        """Execute environment synchronization between training steps."""
+        if not hasattr(self.envs, 'synchronizer') or self.envs.synchronizer is None:
+            return
+        
+        self.envs.current_training_step = self.global_steps
+        
+        sync_mapping = self.envs.synchronizer.evaluate_sync_policy(
+            sync_score_gap=self.config.env.get('sync_score_gap', 2),
+            sync_strategy=self.config.env.get('sync_strategy', 'random')
+        )
+        
+        if len(sync_mapping) == 0:
+            return
+        
+        import logging
+        logging.info(
+            f"Synchronizing {len(sync_mapping)} environments at step {self.global_steps}. "
+            f"Mapping: {sync_mapping}"
+        )
+        
+        self.envs.synchronizer.execute_sync(
+            sync_mapping=sync_mapping,
+            env_manager=self.envs,
+            training_step=self.global_steps
+        )
 
     def fit(self):
         """
@@ -1311,6 +1338,12 @@ class RayPPOTrainer:
 
                 # TODO: make a canonical logger that supports various backend
                 logger.log(data=metrics, step=self.global_steps)
+                
+                # Execute environment synchronization if enabled
+                if self.config.env.get('enable_sync', False):
+                    sync_frequency = self.config.env.get('sync_frequency', 1)
+                    if self.global_steps % sync_frequency == 0:
+                        self._execute_synchronization()
 
                 progress_bar.update(1)
                 self.global_steps += 1

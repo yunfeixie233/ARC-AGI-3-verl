@@ -872,6 +872,17 @@ class TrajectoryCollector:
                     episode_lengths=episode_lengths,
                     )
         
+        # Update synchronizer with final scores if enabled
+        if hasattr(envs, 'synchronizer') and envs.synchronizer is not None:
+            for env_idx in range(batch_size):
+                if len(total_infos[env_idx]) > 0:
+                    final_info = total_infos[env_idx][-1]
+                    envs.synchronizer.update_score(
+                        env_id=env_idx,
+                        score=final_info['score'],
+                        state=final_info['state']
+                    )
+        
         # WANDB LOGGING POINT: Always log trajectories immediately after collection
         # - Vanilla mode (filter_groups.enable=False): Logs once per training step
         # - Dynamic mode (filter_groups.enable=True): Logs after each batch collection
