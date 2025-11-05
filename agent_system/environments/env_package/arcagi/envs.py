@@ -92,12 +92,17 @@ class ARCEnv(BaseDiscreteActionEnv):
             root_url: API endpoint URL
             imitation_jsonl: Path to JSONL file with expert demonstrations (optional)
             imitation_reward: Reward value for matching expert actions (default: 0.5)
+            persistence_enabled: If True, environments persist across training steps (default: False)
         """
         BaseDiscreteActionEnv.__init__(self)
         
         self.mode = mode
         self.game_id = game_id if game_id is not None else "lp85-d265526edbaa"
         self.api_key = api_key or os.getenv("ARC_API_KEY")
+        
+        # Persistence support
+        self.persistence_enabled = kwargs.get('persistence_enabled', False)
+        self.first_reset_done = False
         # Use production server as default, like in the official docs
 
         root_url = "https://three.arcprize.org"
@@ -241,11 +246,35 @@ class ARCEnv(BaseDiscreteActionEnv):
         games_data = r.json()
         self.available_games = [g["game_id"] for g in games_data]
     
-    def reset(self, seed=None):
-        """Reset the environment by starting a new game session."""
-
+    def reset(self, seed=None, skip_reset=False):
+        """Reset the environment by starting a new game session.
         
-        # Open scorecard
+        Args:
+            seed: Random seed (not used by ARC but kept for interface compatibility)
+            skip_reset: If True and persistence is enabled, skip API calls and return current state
+        """
+        
+        # Persistence path: skip reset if enabled and already initialized
+        if skip_reset and self.first_reset_done and self.persistence_enabled:
+            # Safety check: ensure current_frame exists (should always be true if first_reset_done=True)
+            if self.current_frame is None:
+                raise RuntimeError(
+                    "Persistence error: current_frame is None but first_reset_done=True. "
+                    "This indicates the environment was not properly initialized."
+                )
+            
+            obs = self.render(self.mode)
+            frame = ARCFrameData.from_dict(self.current_frame)
+            info = {
+                "game_id": self.game_id,
+                "guid": self.current_guid,
+                "score": frame.score,
+                "state": frame.state,
+                "won": frame.state == "WIN"
+            }
+            return obs, info
+        
+        # Normal reset path: open scorecard and reset game
         self.card_id = self._open_scorecard()
         
         # Reset game
@@ -264,8 +293,6 @@ class ARCEnv(BaseDiscreteActionEnv):
             raise RuntimeError(f"RESET failed: {response.status_code} - {response.text}")
         
         response_data = response.json()
-        # print(f"DEBUG: RESET response: {response_data}")
-        # print(f"DEBUG: RESET response data keys: {response_data.keys()}")
         # Use FrameData pattern like the original agent code
         frame = ARCFrameData.from_dict(response_data)
         
@@ -275,6 +302,9 @@ class ARCEnv(BaseDiscreteActionEnv):
         
         # Store the raw response data for compatibility
         self.current_frame = response_data
+        
+        # Mark that first reset is complete
+        self.first_reset_done = True
         
         obs = self.render(self.mode)
         info = {
@@ -518,10 +548,14 @@ class ARCWorker:
         obs, reward, done, info = self.env.step(action, action_data)
         return obs, reward, done, info
     
-    def reset(self, seed_for_reset):
-        """Reset the environment with given seed"""
-        # ARC environment doesn't use seed in reset, but we keep the interface
-        obs, info = self.env.reset(seed=seed_for_reset)
+    def reset(self, seed_for_reset, skip_reset=False):
+        """Reset the environment with given seed.
+        
+        Args:
+            seed_for_reset: Random seed (not used by ARC but kept for interface compatibility)
+            skip_reset: If True, skip reset and return current state (for persistence)
+        """
+        obs, info = self.env.reset(seed=seed_for_reset, skip_reset=skip_reset)
         self.initial_reset_done = True
         return obs, info
     
@@ -604,10 +638,15 @@ class ARCMultiProcessEnv(gym.Env):
         
         return obs_list, reward_list, done_list, info_list
     
-    def reset(self):
+    def reset(self, skip_reset=False):
         """
         Perform reset in parallel.
-        :return: obs_list and info_list
+        
+        Args:
+            skip_reset: If True, skip reset and return current state (for persistence)
+        
+        Returns:
+            obs_list and info_list
         """
         # Generate seeds (not used by ARC but kept for interface compatibility)
         if self.is_train:
@@ -622,7 +661,7 @@ class ARCMultiProcessEnv(gym.Env):
         # Send reset commands to all workers
         futures = []
         for i, worker in enumerate(self.workers):
-            future = worker.reset.remote(seeds[i])
+            future = worker.reset.remote(seeds[i], skip_reset=skip_reset)
             futures.append(future)
         
         # Collect results

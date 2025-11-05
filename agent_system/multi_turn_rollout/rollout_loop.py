@@ -32,6 +32,68 @@ from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 
 logger = logging.getLogger(__name__)
 
+class ActionRecorder:
+    """
+    Records raw text actions for environment replay across training steps.
+    Stores minimal action-only data needed to restore environment state.
+    """
+    def __init__(self):
+        self._sequences = {}
+    
+    def record(self, env_idx: int, text_action: str):
+        """
+        Record a single text action for an environment.
+        
+        Parameters:
+            env_idx (int): Environment index
+            text_action (str): Text action (e.g., "<answer>(10, 20)</answer>")
+        """
+        if env_idx not in self._sequences:
+            self._sequences[env_idx] = []
+        self._sequences[env_idx].append(text_action)
+    
+    def get_sequence(self, env_idx: int) -> List[str]:
+        """
+        Retrieve action sequence for a specific environment.
+        
+        Parameters:
+            env_idx (int): Environment index
+            
+        Returns:
+            List[str]: List of text actions
+        """
+        return self._sequences.get(env_idx, [])
+    
+    def get_all_sequences(self) -> Dict[int, List[str]]:
+        """
+        Get all environment action sequences.
+        
+        Returns:
+            Dict[int, List[str]]: Dictionary mapping env_idx to action sequences
+        """
+        return self._sequences
+    
+    def has_sequences(self) -> bool:
+        """
+        Check if any actions have been recorded.
+        
+        Returns:
+            bool: True if any actions recorded, False otherwise
+        """
+        return len(self._sequences) > 0
+    
+    def num_actions(self, env_idx: int) -> int:
+        """
+        Count total actions for a specific environment.
+        
+        Parameters:
+            env_idx (int): Environment index
+            
+        Returns:
+            int: Number of recorded actions
+        """
+        return len(self._sequences.get(env_idx, []))
+
 class TrajectoryCollector:
     def __init__(self, config, tokenizer: PreTrainedTokenizer, processor=None):
         """
@@ -45,6 +107,16 @@ class TrajectoryCollector:
         self.config = config
         self.tokenizer = tokenizer
         self.processor = processor
+        
+        enable_persistence = self.config.env.get('enable_persistence', False)
+        if enable_persistence:
+            # With persistence, ActionRecorder is not needed (environments maintain their own state)
+            self.action_recorder = None
+            logger.info("Environment persistence: enabled (ActionRecorder disabled)")
+        else:
+            # Without persistence, ActionRecorder can be used for debugging/logging
+            self.action_recorder = ActionRecorder()
+            logger.info("Environment persistence: disabled (ActionRecorder enabled)")
     
     def _generate_random_valid_actions(self, batch_size: int) -> List[str]:
         """
@@ -300,18 +372,32 @@ class TrajectoryCollector:
         table = wandb.Table(columns=columns, data=step_data)
         
         # Compute additional statistics: count trajectories by score
-        score_counts = {}
+        # Two types of metrics:
+        # 1. total_reward: Sum of reward deltas (episode_rewards) - works correctly with persistence
+        # 2. max_level: Final absolute score from environment - new metric for persistence mode
+        total_reward_counts = {}
+        max_level_counts = {}
         first_reward_one_steps = []
         
         for traj_idx, trajectory_steps in enumerate(total_batch_list):
             if len(trajectory_steps) == 0:
                 continue
             
-            # Count trajectories by their final score
-            final_score = int(episode_rewards[traj_idx])
-            if final_score not in score_counts:
-                score_counts[final_score] = 0
-            score_counts[final_score] += 1
+            # Metric 1: Count by total reward (sum of deltas across trajectory)
+            # episode_rewards[traj_idx] = sum of all reward deltas
+            # This correctly represents score improvement regardless of starting score
+            total_reward = int(episode_rewards[traj_idx])
+            if total_reward not in total_reward_counts:
+                total_reward_counts[total_reward] = 0
+            total_reward_counts[total_reward] += 1
+            
+            # Metric 2: Count by final absolute score (max level achieved)
+            # Use final_score_this_traj from success dict (populated by env manager)
+            # This shows what level the environment reached
+            final_absolute_score = int(success['final_score_this_traj'][traj_idx])
+            if final_absolute_score not in max_level_counts:
+                max_level_counts[final_absolute_score] = 0
+            max_level_counts[final_absolute_score] += 1
             
             # Track first step where reward = 1 (for backward compatibility)
             if episode_rewards[traj_idx] == 1:
@@ -331,9 +417,13 @@ class TrajectoryCollector:
             f"rollout_stats/total_rollouts": len(total_batch_list)
         }
         
-        # Add counts for each score value
-        for score, count in score_counts.items():
-            log_dict[f"rollout_stats/num_trajectories_score_{score}"] = count
+        # Add counts for total reward (delta from start to finish)
+        for score, count in total_reward_counts.items():
+            log_dict[f"rollout_stats/num_traj_total_reward_{score}"] = count
+        
+        # Add counts for max level (final absolute score)
+        for score, count in max_level_counts.items():
+            log_dict[f"rollout_stats/num_traj_max_level_{score}"] = count
         
         # Log to wandb
         wandb.log(log_dict, step=global_step)
@@ -724,6 +814,13 @@ class TrajectoryCollector:
             # Store text actions for potential reuse in next step if execution fails
             text_actions = self.tokenizer.batch_decode(batch.batch['responses'], skip_special_tokens=True)
             previous_text_action = text_actions
+            
+            # Record actions for replay (only if ActionRecorder is enabled)
+            if self.action_recorder is not None:
+                executed_actions = batch.non_tensor_batch.get('executed_actions')
+                if executed_actions is not None:
+                    for env_idx in range(batch_size):
+                        self.action_recorder.record(env_idx, executed_actions[env_idx])
 
             
             if len(rewards.shape) == 2:

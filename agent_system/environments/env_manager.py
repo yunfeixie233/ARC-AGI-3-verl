@@ -680,6 +680,12 @@ def make_envs(config):
         if 'imitation_jsonl' in config.env:
             env_kwargs['imitation_jsonl'] = config.env.imitation_jsonl
             env_kwargs['imitation_reward'] = config.env.imitation_reward if 'imitation_reward' in config.env else 0.5
+        
+        # Add persistence support if enabled (training only)
+        if 'enable_persistence' in config.env:
+            env_kwargs['persistence_enabled'] = config.env.enable_persistence
+        
+        # Build training environments with persistence support
         _envs = build_arc_envs(
             seed=config.env.seed,
             env_num=config.data.train_batch_size,
@@ -689,13 +695,17 @@ def make_envs(config):
             env_kwargs=env_kwargs,
             resources_per_worker=resources_per_worker
         )
+        
+        # Build validation environments WITHOUT persistence (always reset for consistency)
+        val_env_kwargs = env_kwargs.copy()
+        val_env_kwargs['persistence_enabled'] = False  # Validation always resets
         _val_envs = build_arc_envs(
             seed=config.env.seed + 1000,
             env_num=config.data.val_batch_size,
             group_n=1,
             mode=arc_mode,
             is_train=False,
-            env_kwargs=env_kwargs,
+            env_kwargs=val_env_kwargs,
             resources_per_worker=resources_per_worker
         )
         

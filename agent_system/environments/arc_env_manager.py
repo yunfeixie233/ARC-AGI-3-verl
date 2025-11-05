@@ -49,20 +49,35 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         # Single variable for previous observations (stores only what's needed based on mode)
         # Bridges the gap between successive step() calls for (observation, action) pairing
         self.pre_obs = []  # Observations from previous step (format depends on memory_store_mode)
+        
+        # Persistence support
+        self.persistence_enabled = self.config.env.get('enable_persistence', False)
+        self.first_reset_done = False
     
     def reset(self, kwargs):
-        """Reset and handle initial RESET action for ARC-AGI."""
-        obs_list, info_list = self.envs.reset()
+        """Reset and handle initial RESET action for ARC-AGI.
         
-        self.memory.reset(batch_size=len(obs_list))
+        With persistence enabled, subsequent resets skip environment reset and preserve memory.
+        """
+        # Determine if we should skip reset (persistence mode after first reset)
+        skip_reset = self.persistence_enabled and self.first_reset_done
         
+        # Call environment reset with skip flag
+        obs_list, info_list = self.envs.reset(skip_reset=skip_reset)
+        
+        # Only reset memory if NOT persisting
+        if not skip_reset:
+            self.memory.reset(batch_size=len(obs_list))
+        
+        # Handle initial RESET action only on first reset
         if not self.initial_reset_done:
             reset_actions = [0] * len(obs_list)
             reset_action_data = [None] * len(obs_list)
             obs_list, _, _, info_list = self.envs.step(reset_actions, reset_action_data)
             self.initial_reset_done = True
         
-        observations = self._format_observations(obs_list, info_list, init=True)
+        # Format observations: init=True only on actual reset, init=False when persisting (to include history)
+        observations = self._format_observations(obs_list, info_list, init=(not skip_reset))
         
         self.current_obs = obs_list
         
@@ -70,17 +85,22 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         # Memory pattern: each entry is (observation_that_led_to_action, action_taken)
         # Without storing initial obs here, the first step() call would have nothing to pair with first action
         # Compute ONLY what's needed based on memory_store_mode (determined at init)
-        if self.memory_store_mode == 'response':
-            self.pre_obs = self._build_text_only_obs(obs_list, info_list)
-        elif self.memory_store_mode == 'component':
-            self.pre_obs = self._extract_component_contexts(obs_list)
-        else:
-            raise ValueError(
-                f"Unknown memory_store_mode: '{self.memory_store_mode}'. "
-                f"Supported modes: ['response', 'component']"
-            )
+        # Only update pre_obs if NOT skipping reset (on skip, pre_obs already contains last step's observation)
+        if not skip_reset:
+            if self.memory_store_mode == 'response':
+                self.pre_obs = self._build_text_only_obs(obs_list, info_list)
+            elif self.memory_store_mode == 'component':
+                self.pre_obs = self._extract_component_contexts(obs_list)
+            else:
+                raise ValueError(
+                    f"Unknown memory_store_mode: '{self.memory_store_mode}'. "
+                    f"Supported modes: ['response', 'component']"
+                )
         
         self.current_states = [info['state'] for info in info_list]
+        
+        # Mark that first reset is complete
+        self.first_reset_done = True
         
         return observations, info_list
     
@@ -464,11 +484,6 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
                 active = True
             if active:
                 info = total_infos[batch_idx][i]
-                if 'won' in info:
-                    won_value = float(info['won'])
-                else:
-                    won_value = 0.0
-                success['success_rate'].append(won_value)
-                success['final_score'].append(info['score'])
+                success['final_score_this_traj'].append(info['score'])
                 return
 

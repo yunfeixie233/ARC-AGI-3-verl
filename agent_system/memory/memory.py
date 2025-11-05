@@ -24,6 +24,7 @@ class SimpleMemory(BaseMemory):
         self._data = None
         self.keys = None
         self.batch_size = 0
+        self._checkpoint = None
 
     def __len__(self):
         return len(self._data)
