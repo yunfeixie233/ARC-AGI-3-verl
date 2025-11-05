@@ -539,6 +539,10 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         """
         obs, info = self.envs.reset_single_env(env_id)
         
+        # Send RESET action (action 0) to start the game (required by ARC API)
+        # This matches the behavior in the batch reset() method
+        obs, reward, done, info = self.envs.step_single_env(env_id, action=0, action_data=None)
+        
         self.current_obs[env_id] = obs
         self.current_states[env_id] = info['state']
         self.previous_info_list[env_id] = info

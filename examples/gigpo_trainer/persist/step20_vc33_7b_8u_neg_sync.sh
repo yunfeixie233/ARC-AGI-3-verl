@@ -36,7 +36,7 @@ python3 -m verl.trainer.main_ppo \
     data.val_files=./data/visual/test.parquet \
     data.train_batch_size=$train_data_size \
     data.val_batch_size=$val_data_size \
-    data.max_prompt_length=10000 \
+    data.max_prompt_length=20000 \
     data.max_response_length=1024 \
     data.filter_overlong_prompts=True \
     data.truncation='error' \
