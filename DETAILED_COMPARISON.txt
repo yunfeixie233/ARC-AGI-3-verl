@@ -1,0 +1,548 @@
+DETAILED COMPARISON: Unit Test vs Verl-Agent
+=============================================
+
+CRITICAL OBSERVATION
+--------------------
+- Unit Test: 500 actions, 7/7 SUCCESS
+- Verl-Agent: 700 actions, 6/7 SUCCESS, 1/7 FAIL (always the same one)
+
+The phrase "one environment ALWAYS fails" is key - it's DETERMINISTIC.
+
+DETAILED CODE PATH COMPARISON
+==============================
+
+## PATH 1: Environment Reset
+-----------------------------
+
+Unit Test (test_sync_simple.py):
+```python
+# SimpleARCEnvManager.reset_single_env()
+env = self.envs[env_id]  # Direct reference
+obs, info = env.reset()  # Direct call
+```
+
+Verl-Agent (arc_env_manager.py + envs.py):
+```python
+# ARCEnvironmentManager.reset_single_env()
+obs, info = self.envs.reset_single_env(env_id)
+  ↓
+# ARCMultiProcessEnv.reset_single_env()
+future = self.workers[env_id].reset.remote(seed=0, skip_reset=False)
+obs, info = ray.get(future)
+  ↓
+# ARCWorker.reset() (inside Ray actor)
+obs, info = self.env.reset(seed=seed_for_reset, skip_reset=skip_reset)
+self.initial_reset_done = True  # WORKER-LEVEL FLAG
+return obs, info
+  ↓
+# ARCEnv.reset()
+self.card_id = self._open_scorecard()
+self.current_guid = ""
+self.current_frame = initial_frame_data
+self.first_reset_done = True  # ENV-LEVEL FLAG
+return obs, info
+```
+
+DIFFERENCE #1: Double Flag Management
+- ARCWorker.initial_reset_done (worker-level)
+- ARCEnv.first_reset_done (env-level)
+- Both set to True, but only env-level affects behavior
+
+POTENTIAL BUG: These flags never get reset to False!
+If we sync the same environment multiple times, first_reset_done stays True.
+
+## PATH 2: Action Execution
+---------------------------
+
+Unit Test:
+```python
+# SimpleARCEnvManager.replay_action_sequence()
+env = self.envs[env_id]
+obs, reward, done, info = env.step(action_id, action_data)
+```
+
+Verl-Agent:
+```python
+# ARCEnvironmentManager.replay_actions_on_env()
+obs, reward, done, info = self.step_single_env_with_memory(env_id, text_action, ...)
+  ↓
+# ARCEnvironmentManager.step_single_env_with_memory()
+# Projects text_action to action/action_data
+obs, reward, done, info = self.envs.step_single_env(env_id, action, action_data)
+  ↓
+# ARCMultiProcessEnv.step_single_env()
+future = self.workers[env_id].step.remote(action, action_data)
+obs, reward, done, info = ray.get(future)
+  ↓
+# ARCWorker.step()
+obs, reward, done, info = self.env.step(action, action_data)
+  ↓
+# ARCEnv.step()
+request_data = {"game_id": ..., "card_id": self.card_id}
+if self.current_guid:
+    request_data["guid"] = self.current_guid
+response = self.session.post(...)
+```
+
+DIFFERENCE #2: Extra Layers and State Tracking
+- Verl-Agent has 4 layers: EnvManager -> MultiProcessEnv -> Worker -> Env
+- Each layer tracks state
+- More opportunities for state corruption
+
+## PATH 3: State Variable Updates
+----------------------------------
+
+Unit Test:
+- NO state variables beyond the env itself
+- No current_obs, current_states, pre_obs tracking
+
+Verl-Agent (arc_env_manager.py):
+```python
+# In reset_single_env()
+self.current_obs[env_id] = obs
+self.current_states[env_id] = info['state']
+self.previous_info_list[env_id] = info
+self.pre_obs[env_id] = ...
+
+# In step_single_env_with_memory()
+self.current_obs[env_id] = obs
+self.current_states[env_id] = info['state']
+self.previous_info_list[env_id] = info
+self.pre_obs[env_id] = ...
+```
+
+DIFFERENCE #3: List Indexing Assumptions
+Lists are initialized in reset() to have num_envs elements.
+But what if reset_single_env() is called with env_id >= len(self.current_obs)?
+
+Check the initialization:
+```python
+def reset(self, kwargs):
+    obs_list, info_list = self.envs.reset(skip_reset=skip_reset)
+    # ...
+    self.current_obs = obs_list  # Sets to list of size num_envs
+    self.current_states = [info['state'] for info in info_list]  # Size num_envs
+    self.previous_info_list = info_list  # Size num_envs
+```
+
+So after reset(), lists have num_envs elements.
+
+But what if during synchronization, we try to access an index that doesn't exist?
+
+Actually, looking at the code, reset_single_env() does:
+```python
+self.current_obs[env_id] = obs  # ASSIGNS to existing index
+```
+
+This assumes current_obs already has size > env_id.
+
+POTENTIAL BUG: If current_obs is not properly sized!
+
+Let me check: When is current_obs initialized?
+
+In __init__:
+```python
+self.current_states = []  # Empty list!
+```
+
+In reset():
+```python
+self.current_obs = obs_list  # Replaces with new list of size num_envs
+```
+
+So current_obs is only properly sized AFTER reset() is called.
+
+If reset_single_env() is called BEFORE reset(), we'd get an IndexError!
+
+But wait, in the training loop, reset() IS called first (in rollout_loop.py line 750).
+
+So this shouldn't be an issue...
+
+UNLESS: There's a case where reset() returns a different number of elements than expected!
+
+Let me check reset() with skip_reset=True (persistence mode):
+```python
+if skip_reset and self.first_reset_done:
+    # Returns current state without calling envs.reset()
+    # ... but it doesn't update self.current_obs!
+```
+
+AH HA! When skip_reset=True, reset() doesn't update current_obs size!
+
+If persistence is enabled and we call reset() with skip_reset=True,
+self.current_obs might still be the old list from the previous reset.
+
+If num_envs changed (shouldn't happen in practice), we'd have size mismatch.
+
+But more importantly...
+
+## PATH 4: Memory Operations
+-----------------------------
+
+Unit Test:
+- NO memory operations
+- Just reset and replay
+
+Verl-Agent (synchronizer._synchronize_single_env):
+```python
+env_manager.reset_single_env(target_env_id)
+env_manager.memory.clear_single_env(target_env_id)  # Clear memory
+
+final_score, final_state = env_manager.replay_actions_on_env(target_env_id, source_sequence)
+
+# During replay, step_single_env_with_memory() does:
+# 1. Get score_before from previous_info_list[env_id]
+# 2. Store to memory via _store_memory_based_on_mode()
+# 3. Update current_obs[env_id], current_states[env_id], previous_info_list[env_id]
+
+env_manager.memory.clear_single_env(target_env_id)  # Clear again
+env_manager.copy_env_state(source_env_id, target_env_id)  # Copy memory
+
+# Verify states
+assert env_manager.current_states[target_env_id] == env_manager.current_states[source_env_id]
+assert env_manager.previous_info_list[target_env_id]['score'] == env_manager.previous_info_list[source_env_id]['score']
+```
+
+DIFFERENCE #4: State Comparison Assertions
+
+These assertions compare target vs source AFTER replay.
+But source environment's state comes from normal gameplay, while target's comes from replay.
+
+If there's ANY non-determinism in the replay (API responses, timing), the states might not match!
+
+The assertion on line 306:
+```python
+assert target_current_state == source_current_state
+```
+
+If this fails, we'd get an AssertionError, not GAME_NOT_STARTED_ERROR.
+
+So the assertions are probably not the issue.
+
+## PATH 5: Synchronizer Action Sequence Storage
+------------------------------------------------
+
+Unit Test:
+- Generates fresh action sequence for each test
+- No interaction with real synchronizer
+
+Verl-Agent:
+- Synchronizer records actions during gameplay
+- Action sequence built over multiple training steps
+- Contains real actions from LLM
+
+POTENTIAL ISSUE: Action sequence corruption
+
+What if the source environment's action sequence contains:
+- Invalid actions (that somehow got recorded)
+- Actions with stale data
+- Actions that reference old game state
+
+Let me think... if action sequence has 700 actions, and 6/7 envs replay successfully,
+the sequence itself should be valid.
+
+So the issue is specific to ONE environment's Ray worker state.
+
+## SMOKING GUN: Ray Worker State Pollution
+-------------------------------------------
+
+Here's my theory:
+
+1. During normal training:
+   - All 8 environments play normally
+   - Sessions accumulate cookies, state, etc.
+   - Each ARCEnv has: card_id, current_guid, current_frame
+
+2. Synchronization triggered:
+   - Call reset_single_env() on envs 0-6
+   - Each opens NEW scorecard (new card_id)
+   - Sets current_guid = ""
+   - Sets current_frame to dummy frame
+
+3. During replay for env 0-5:
+   - RESET action sent successfully
+   - Gets new guid from response
+   - Updates current_guid
+   - Subsequent actions use new guid
+   - SUCCESS
+
+4. During replay for env 6:
+   - RESET action sent
+   - But somehow request_data has WRONG data
+   - Possible causes:
+     a) card_id is stale (from previous scorecard)
+     b) game_id in current_frame is wrong
+     c) Session has stale cookies (FIXED by clearing cookies)
+     d) Ray worker state corrupted
+
+Wait, I already fixed session cookies. What else could it be?
+
+Let me check if there's any SHARED state between Ray workers...
+
+No, Ray workers are isolated. Each has its own ARCEnv instance.
+
+Let me think about the "_open_scorecard" call...
+
+If _open_scorecard() is called and the API request fails or returns an error,
+what happens?
+
+```python
+def _open_scorecard(self):
+    self.session.cookies.clear()  # Now cleared
+    json_data = {"tags": ["arcenv", "test"]}
+    r = self._retry_api_call(...)  # Retries up to 10 times
+    response_data = r.json()
+    return response_data["card_id"]
+```
+
+If the API returns an error after all retries, _retry_api_call raises RuntimeError.
+Then reset() would fail, and we'd see that error, not GAME_NOT_STARTED_ERROR.
+
+So scorecard opening must be succeeding.
+
+The error happens during replay, specifically when sending an action.
+
+Let me think about this: If 6/7 envs succeed and 1 fails, and they're all replaying
+the SAME action sequence, what could be different about the failing env?
+
+The ONLY difference is:
+- Different Ray worker
+- Different ARCEnv instance inside that worker
+- Different card_id (each env opens its own scorecard)
+- Different guid (each env gets its own guid from RESET response)
+
+But the code flow is identical!
+
+Unless... there's a bug in how ARCEnv.reset() initializes current_frame!
+
+Let me check the dummy frame:
+```python
+initial_frame_data = {
+    "game_id": self.game_id,  # From __init__, should be correct
+    "frame": [[0]],
+    "state": "NOT_PLAYED",
+    "score": 0,
+    "guid": ""
+}
+```
+
+What if self.game_id is somehow corrupted in ONE of the Ray workers?
+
+If game_id was set incorrectly during __init__, then:
+- current_frame["game_id"] would be wrong
+- step() would send wrong game_id to API
+- API would reject with "game not started" or similar error
+
+Let me check how game_id is set in ARCEnv.__init__:
+```python
+self.game_id = game_id if game_id is not None else "lp85-d265526edbaa"
+```
+
+It's passed in from env_kwargs. If all Ray workers receive the same env_kwargs,
+they should all have the same game_id.
+
+Hmm, I'm running out of obvious differences.
+
+Let me look at the actual error message again:
+"game vc33-6ae7bf49eea5 is available but has not been started, send RESET to begin playing"
+
+This specifically says game "vc33-6ae7bf49eea5" - so the game_id IS correct!
+
+The issue is that the game "has not been started" - meaning RESET wasn't sent.
+
+But we KNOW RESET is sent (it's the first action in the sequence, and 6/7 succeed).
+
+So why would ONE environment's RESET not register with the API?
+
+Options:
+1. RESET sent with wrong card_id
+2. RESET sent with wrong guid (but we don't send guid for initial RESET now)
+3. RESET sent to wrong API endpoint
+4. RESET request timed out
+5. API server-side issue (per-account concurrent game limit?)
+
+Actually, option 5 is interesting. What if the API has a limit on:
+- Max concurrent games per account
+- Max scorecards open simultaneously
+- Max games per scorecard
+
+If we open 8 scorecards initially, then try to open 7 MORE scorecards during sync,
+we'd have 15 scorecards open! Maybe the API limits to 14?
+
+Let me check the docs...
+
+Actually, the docs say scorecards auto-close after 15 minutes. So old ones should close.
+
+But what if during the unit test, we're closing environments properly, while in Verl-Agent,
+some scorecards remain open?
+
+Let me check if the unit test closes properly...
+
+Actually, looking at the unit test more carefully, I see that it DOESN'T close
+the initial 8 environments until the very end! So it DOES have multiple scorecards open.
+
+Hmm, but the unit test succeeds, so concurrent scorecards shouldn't be the issue.
+
+Wait, I need to think about WHEN the error occurs.
+
+Looking at the error traceback in the original message:
+```
+File "arc_env_manager.py", line 705, in replay_actions_on_env
+File "arc_env_manager.py", line 633, in step_single_env_with_memory
+File "envs.py", line 786, in step_single_env
+File "envs.py", line 604, in step (ARCWorker.step)
+File "envs.py", line 397, in step (ARCEnv.step)
+RuntimeError: API call failed (attempt 10/10): 400 - GAME_NOT_STARTED_ERROR
+```
+
+The error is at line 397, which is during _retry_api_call when sending the action.
+
+So the action request is being sent, but API rejects it after 10 retries.
+
+This means it's not a timeout - the API IS responding, just with an error.
+
+Let me think about what could cause the API to return GAME_NOT_STARTED_ERROR
+for ONE environment but not others, when they're all doing the same thing...
+
+AH! I just thought of something!
+
+What if the issue is with the COPY of the action sequence?
+
+In synchronizer._synchronize_single_env():
+```python
+source_sequence = self._action_sequences[source_env_id]
+```
+
+This is a REFERENCE, not a copy! If source_env_id keeps executing actions during sync,
+the sequence could change mid-replay!
+
+No wait, synchronization happens BETWEEN training steps, not during rollout.
+So the action sequence shouldn't be changing.
+
+Let me look at copy vs reference more carefully:
+
+```python
+# Line 260
+source_sequence = self._action_sequences[source_env_id]
+
+# Later, line 327
+self._action_sequences[target_env_id] = source_sequence.copy()
+```
+
+So we DO copy when storing to target. But during replay, we use source_sequence directly.
+
+If source_sequence is a list of ActionRecord objects, and those objects contain
+mutable dicts (action_data), could there be issues?
+
+Actually, action_data={'x': 10, 'y': 20} is created fresh for each action.
+And ActionRecord is a dataclass, should be immutable.
+
+I'm struggling to find the bug. Let me approach from a different angle.
+
+## DIAGNOSTIC APPROACH
+----------------------
+
+The unit test tells us the CODE LOGIC is correct (7/7 success).
+Verl-Agent tells us there's an ENVIRONMENTAL issue (1/7 fails).
+
+"Always fails" suggests it's always the same environment (e.g., env 3 or env 6).
+
+Hypotheses:
+1. One specific Ray worker has corrupted state
+2. One specific env_id triggers a code path bug
+3. Timing: The failing env is always processed at a specific time (e.g., last)
+4. API-side: The failing env hits an API limit or quota
+
+To diagnose:
+- Log which specific env_id fails (is it always env 6? env 3? varies?)
+- Log the exact request_data being sent when it fails
+- Compare failed env's request_data with successful env's request_data
+- Check if it's timing-related (always the last one? first one? middle?)
+
+## ADDITIONAL POTENTIAL FIXES
+==============================
+
+FIX #8: Ensure card_id and current_guid are fresh
+--------------------------------------------------
+
+Add validation in ARCEnv.step() before sending request:
+
+```python
+def step(self, action, action_data=None):
+    # Validate we have valid card_id before making request
+    if self.card_id is None:
+        raise RuntimeError(
+            f"card_id is None! This indicates reset() was not called properly. "
+            f"Current state: guid='{self.current_guid}', game_id='{self.game_id}'"
+        )
+    
+    # Build request...
+```
+
+FIX #9: Reset first_reset_done flag during non-persistence reset
+-----------------------------------------------------------------
+
+In ARCEnv.reset() when skip_reset=False:
+
+```python
+# Normal reset path
+self.card_id = self._open_scorecard()
+
+# RESET the first_reset_done flag for non-persistence resets
+# This ensures reset() can be called multiple times cleanly
+self.first_reset_done = False  # Reset the flag
+
+initial_frame_data = {
+    "game_id": self.game_id,
+    "frame": [[0]],
+    "state": "NOT_PLAYED",
+    "score": 0,
+    "guid": ""
+}
+
+self.current_guid = ""
+self.current_frame = initial_frame_data
+
+# Now set it to True after initialization
+self.first_reset_done = True
+```
+
+Wait, that doesn't make sense. Let me think again...
+
+Actually, the flag logic might be OK. Let me focus on the session cookies fix
+and see if that resolves the issue.
+
+FIX #10: Add Detailed Error Logging
+------------------------------------
+
+To diagnose the exact cause, add logging in ARCEnv.step():
+
+```python
+def step(self, action, action_data=None):
+    action_name = self.ACTION_LOOKUP[action]
+    
+    request_data = {
+        "game_id": self.current_frame["game_id"],
+        "card_id": self.card_id
+    }
+    
+    if self.current_guid:
+        request_data["guid"] = self.current_guid
+    
+    if action_data:
+        request_data.update(action_data)
+    
+    # ADD LOGGING
+    import logging
+    logger = logging.getLogger(__name__)
+    logger.info(f"ARCEnv.step: action={action_name}, "
+                f"card_id={self.card_id}, "
+                f"guid='{self.current_guid[:8] if self.current_guid else ''}', "
+                f"game_id={self.game_id}")
+    
+    # Execute action with retry
+    response = self._retry_api_call(...)
+```
+
+This will help identify which environment fails and with what parameters.
+

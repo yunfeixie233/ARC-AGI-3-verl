@@ -238,14 +238,15 @@ class ARCEnv(BaseDiscreteActionEnv):
         # Numpy comparison is fast and handles all cases
         return np.array_equal(arr1, arr2)
     
-    def _retry_api_call(self, func, max_retries=10, initial_delay=1.0):
+    def _retry_api_call(self, func, max_retries=10, initial_delay=1.0, max_delay=10.0):
         """
-        Retry API call with exponential backoff.
+        Retry API call with exponential backoff (capped).
         
         Args:
             func: Function to call (should return requests.Response)
             max_retries: Maximum number of retry attempts
             initial_delay: Initial delay in seconds between retries
+            max_delay: Maximum delay cap to prevent excessive wait times
             
         Returns:
             Response object from successful call
@@ -268,7 +269,8 @@ class ARCEnv(BaseDiscreteActionEnv):
             )
             
             if attempt < max_retries - 1:
-                time.sleep(delay)
+                # Cap delay to max_delay to prevent excessive accumulation
+                time.sleep(min(delay, max_delay))
                 delay *= 2
         
         raise last_exception
@@ -356,6 +358,11 @@ class ARCEnv(BaseDiscreteActionEnv):
     
     def _open_scorecard(self):
         """Open a new scorecard session."""
+        # Clear session cookies to avoid pollution from previous scorecards
+        # This is critical when ARCEnv instances are reused (e.g., in Ray workers)
+        # Without this, stale cookies from old scorecards can cause API errors
+        self.session.cookies.clear()
+        
         json_data = {"tags": ["arcenv", "test"]}
         
         r = self._retry_api_call(
@@ -380,14 +387,35 @@ class ARCEnv(BaseDiscreteActionEnv):
         if action not in self.ACTION_LOOKUP:
             raise ValueError(f"Invalid action: {action}")
         
+        # Validate environment state before making API request
+        if self.card_id is None:
+            raise RuntimeError(
+                f"card_id is None! Environment not properly initialized. "
+                f"Call reset() before step(). "
+                f"State: game_id={self.game_id}, guid='{self.current_guid}'"
+            )
+        
+        # For non-RESET actions, verify game was started (has guid)
+        if action != 0 and not self.current_guid:
+            raise RuntimeError(
+                f"current_guid is empty for action {action}! "
+                f"RESET action (action=0) must be sent first to start the game. "
+                f"State: card_id={self.card_id}, game_id={self.game_id}"
+            )
+        
         action_name = self.ACTION_LOOKUP[action]
         
         # Build request data
+        # Use self.game_id directly (not from current_frame) to avoid corruption
         request_data = {
-            "game_id": self.current_frame["game_id"],
-            "card_id": self.card_id,
-            "guid": self.current_guid
+            "game_id": self.game_id,
+            "card_id": self.card_id
         }
+        
+        # Only add guid if it exists (not empty string)
+        # Initial RESET should not include guid - it's obtained from the response
+        if self.current_guid:
+            request_data["guid"] = self.current_guid
         
         # Add any additional action data (e.g., x,y for ACTION6)
         if action_data:
@@ -458,7 +486,8 @@ class ARCEnv(BaseDiscreteActionEnv):
             "state": frame.state,
             "score_change": score_change,
             "imitation_match": imitation_match,
-            "no_progress_penalty_applied": no_progress_penalty_applied
+            "no_progress_penalty_applied": no_progress_penalty_applied,
+            "guid": self.current_guid
         }
         
         return obs, reward, done, info
