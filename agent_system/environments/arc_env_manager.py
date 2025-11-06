@@ -129,6 +129,9 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
                 action_data_list[i] = None
                 valids[i] = True
         
+        # Calculate step_idx BEFORE storing to memory (index of current step being recorded)
+        step_indices = [len(self.memory[i]) if self.memory._data else 0 for i in range(len(text_actions))]
+        
         next_obs_list, reward_list, done_list, info_list = self.envs.step(actions, action_data_list)
         
         # Store memory: pair (previous_observation, action_just_taken, validity_message)
@@ -150,7 +153,7 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
                     score_after=info_list[i]['score'],
                     state_after=info_list[i]['state'],
                     training_step=self.current_training_step,
-                    step_idx=len(self.memory[i]) if self.memory._data else 0
+                    step_idx=step_indices[i]
                 )
         
         for i, info in enumerate(info_list):
@@ -557,7 +560,8 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
     def step_single_env_with_memory(
         self,
         env_id: int,
-        text_action: str
+        text_action: str,
+        record_to_synchronizer: bool = True
     ) -> Tuple[Any, float, bool, Dict]:
         """
         Execute action on single environment and record to memory.
@@ -568,6 +572,8 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         Args:
             env_id: Environment index
             text_action: Text action to execute
+            record_to_synchronizer: If True, record action to synchronizer (default: True)
+                                    Set to False during replay to avoid duplicate recording
             
         Returns:
             (obs, reward, done, info)
@@ -578,6 +584,9 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         action_data = action_data_list[0]
         
         score_before = self.previous_info_list[env_id]['score'] if self.previous_info_list and len(self.previous_info_list) > env_id else 0
+        
+        # Calculate step_idx BEFORE storing to memory (index of current step being recorded)
+        step_idx = len(self.memory[env_id]) if self.memory._data else 0
         
         obs, reward, done, info = self.envs.step_single_env(env_id, action, action_data)
         
@@ -591,7 +600,8 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             env_id=env_id
         )
         
-        if self.synchronizer is not None:
+        # Only record to synchronizer if not replaying (to avoid duplicates)
+        if self.synchronizer is not None and record_to_synchronizer:
             self.synchronizer.record_action(
                 env_id=env_id,
                 text_action=text_action,
@@ -601,7 +611,7 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
                 score_after=info['score'],
                 state_after=info['state'],
                 training_step=self.current_training_step,
-                step_idx=len(self.memory[env_id]) if self.memory._data else 0
+                step_idx=step_idx
             )
         
         if self.memory_store_mode == 'response':
@@ -630,13 +640,20 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         Returns:
             (final_score, final_state)
         """
-        final_score = 0
-        final_state = "NOT_PLAYED"
+        # Get initial state from previous_info_list (set by reset_single_env)
+        if self.previous_info_list and len(self.previous_info_list) > env_id:
+            final_score = self.previous_info_list[env_id]['score']
+            final_state = self.previous_info_list[env_id]['state']
+        else:
+            final_score = 0
+            final_state = "NOT_PLAYED"
         
         for action_record in action_sequence:
+            # Don't record to synchronizer during replay (actions already recorded)
             obs, reward, done, info = self.step_single_env_with_memory(
                 env_id=env_id,
-                text_action=action_record.text_action
+                text_action=action_record.text_action,
+                record_to_synchronizer=False
             )
             final_score = info['score']
             final_state = info['state']

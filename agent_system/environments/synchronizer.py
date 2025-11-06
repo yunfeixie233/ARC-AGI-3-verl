@@ -262,6 +262,9 @@ class EnvironmentSynchronizer:
         expected_state = self._current_states[source_env_id]
         source_memory_length = env_manager.memory.get_memory_length(source_env_id)
         
+        # Capture target's score BEFORE sync (for SyncRecord)
+        score_before_sync = self._current_scores[target_env_id]
+        
         logger.info(
             f"Syncing env {target_env_id} to env {source_env_id}: "
             f"replaying {len(source_sequence)} actions, then copying {source_memory_length} memory entries"
@@ -327,7 +330,7 @@ class EnvironmentSynchronizer:
             training_step=training_step,
             target_env_id=target_env_id,
             source_env_id=source_env_id,
-            score_before=self._current_scores[target_env_id],
+            score_before=score_before_sync,
             score_after=final_score,
             expected_score=expected_score,
             expected_state=expected_state,
