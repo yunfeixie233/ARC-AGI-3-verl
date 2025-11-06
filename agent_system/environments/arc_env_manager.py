@@ -58,6 +58,9 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         self.synchronizer = None
         self.previous_info_list = []
         self.current_training_step = 0
+        
+        # Playback FPS for action replay (mimics agent.py Playback class)
+        self.playback_fps = self.config.env.get('playback_fps', 5)
     
     def reset(self, kwargs):
         """Reset and handle initial RESET action for ARC-AGI.
@@ -75,10 +78,40 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             self.memory.reset(batch_size=len(obs_list))
         
         # Handle initial RESET action only on first reset
+        # NOTE: This RESET action MUST be recorded to the synchronizer for uniform handling.
+        # All RESETs (initial or during gameplay) go through the action system.
+        # During synchronization, replaying the action sequence will include this initial RESET.
         if not self.initial_reset_done:
             reset_actions = [0] * len(obs_list)
             reset_action_data = [None] * len(obs_list)
+            
+            # Calculate step_idx BEFORE recording (should be 0 for initial RESET)
+            step_indices = [0] * len(obs_list)
+            
+            # Get scores before RESET (should be 0 for initial state)
+            scores_before = [0] * len(obs_list)
+            
+            # Send RESET action to API
+            # ARCEnv.reset() only opened scorecard, didn't send RESET to API yet
             obs_list, _, _, info_list = self.envs.step(reset_actions, reset_action_data)
+            
+            # CRITICAL: Record initial RESET to synchronizer for uniform handling
+            # We call self.envs.step() directly (bypassing ARCEnvironmentManager.step()),
+            # so we must manually record to synchronizer here
+            if self.synchronizer is not None:
+                for i in range(len(obs_list)):
+                    self.synchronizer.record_action(
+                        env_id=i,
+                        text_action="RESET",  # Text representation of RESET action
+                        action_id=0,           # Action ID for RESET
+                        action_data=None,      # No additional data for RESET
+                        score_before=scores_before[i],
+                        score_after=info_list[i]['score'],
+                        state_after=info_list[i]['state'],
+                        training_step=self.current_training_step,
+                        step_idx=step_indices[i]
+                    )
+            
             self.initial_reset_done = True
         
         # Format observations: init=True only on actual reset, init=False when persisting (to include history)
@@ -534,17 +567,19 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         """
         Reset a single environment (for synchronization).
         
+        NOTE: This only opens a new scorecard. It does NOT send RESET action.
+        The RESET action will come from replaying the action sequence, which
+        includes the initial RESET as its first action (uniform handling).
+        
         Args:
             env_id: Environment index to reset
             
         Returns:
             (obs, info) for the reset environment
         """
+        # ARCEnv.reset() only opens scorecard, doesn't send RESET to API
+        # The RESET will come from replay_actions_on_env() as the first action
         obs, info = self.envs.reset_single_env(env_id)
-        
-        # Send RESET action (action 0) to start the game (required by ARC API)
-        # This matches the behavior in the batch reset() method
-        obs, reward, done, info = self.envs.step_single_env(env_id, action=0, action_data=None)
         
         self.current_obs[env_id] = obs
         self.current_states[env_id] = info['state']
@@ -578,10 +613,17 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         Returns:
             (obs, reward, done, info)
         """
-        actions, valids, action_data_list = self.projection_f([text_action])
-        
-        action = actions[0]
-        action_data = action_data_list[0]
+        # Special handling for RESET action (recorded during initial reset)
+        if text_action == "RESET":
+            action = 0
+            action_data = None
+            valid = True
+        else:
+            # Normal action projection for ACTION6 (click coordinates)
+            actions, valids, action_data_list = self.projection_f([text_action])
+            action = actions[0]
+            action_data = action_data_list[0]
+            valid = valids[0]
         
         score_before = self.previous_info_list[env_id]['score'] if self.previous_info_list and len(self.previous_info_list) > env_id else 0
         
@@ -633,6 +675,9 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         """
         Replay a sequence of actions on a specific environment.
         
+        Mimics the Playback class from agent.py by implementing rate limiting
+        to avoid overwhelming the API.
+        
         Args:
             env_id: Environment index
             action_sequence: List of ActionRecord to replay
@@ -640,6 +685,8 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         Returns:
             (final_score, final_state)
         """
+        import time
+        
         # Get initial state from previous_info_list (set by reset_single_env)
         if self.previous_info_list and len(self.previous_info_list) > env_id:
             final_score = self.previous_info_list[env_id]['score']
@@ -648,7 +695,12 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             final_score = 0
             final_state = "NOT_PLAYED"
         
+        # Calculate target frame time based on playback_fps (mimics agent.py Playback class)
+        target_frame_time = 1.0 / self.playback_fps
+        
         for action_record in action_sequence:
+            loop_start_time = time.time()
+            
             # Don't record to synchronizer during replay (actions already recorded)
             obs, reward, done, info = self.step_single_env_with_memory(
                 env_id=env_id,
@@ -657,6 +709,12 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             )
             final_score = info['score']
             final_state = info['state']
+            
+            # Rate limiting: sleep to maintain playback_fps (mimics agent.py lines 278-282)
+            elapsed_time = time.time() - loop_start_time
+            sleep_time = max(0, target_frame_time - elapsed_time)
+            if sleep_time > 0:
+                time.sleep(sleep_time)
         
         return final_score, final_state
     

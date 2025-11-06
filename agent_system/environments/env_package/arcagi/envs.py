@@ -289,7 +289,14 @@ class ARCEnv(BaseDiscreteActionEnv):
         self.available_games = [g["game_id"] for g in games_data]
     
     def reset(self, seed=None, skip_reset=False):
-        """Reset the environment by starting a new game session.
+        """Reset the environment by opening a scorecard.
+        
+        NOTE: This method only opens a new scorecard to get card_id.
+        It does NOT send RESET action to the API. The actual RESET action
+        should be sent as the first action via step(action=0).
+        
+        This design ensures uniform handling: all RESETs go through the
+        action system and are recorded to the synchronizer.
         
         Args:
             seed: Random seed (not used by ARC but kept for interface compatibility)
@@ -316,33 +323,22 @@ class ARCEnv(BaseDiscreteActionEnv):
             }
             return obs, info
         
-        # Normal reset path: open scorecard and reset game
+        # Normal reset path: ONLY open scorecard (do NOT send RESET action)
+        # The RESET action will be sent as the first action via step(action=0)
         self.card_id = self._open_scorecard()
         
-        # Reset game
-        reset_data = {
+        # Create initial frame with NOT_PLAYED state (before RESET is sent)
+        # The guid will be set when the first RESET action is executed
+        initial_frame_data = {
             "game_id": self.game_id,
-            "card_id": self.card_id
+            "frame": [[0]],  # Dummy 1x1 grid
+            "state": "NOT_PLAYED",
+            "score": 0,
+            "guid": ""
         }
         
-        response = self._retry_api_call(
-            lambda: self.session.post(
-                f"{self.root_url}/api/cmd/RESET",
-                json=reset_data,
-                timeout=10
-            )
-        )
-        
-        response_data = response.json()
-        # Use FrameData pattern like the original agent code
-        frame = ARCFrameData.from_dict(response_data)
-        
-        # Only update guid if it exists (following original append_frame pattern)
-        if frame.guid:
-            self.current_guid = frame.guid
-        
-        # Store the raw response data for compatibility
-        self.current_frame = response_data
+        self.current_guid = ""
+        self.current_frame = initial_frame_data
         
         # Mark that first reset is complete
         self.first_reset_done = True
@@ -351,9 +347,9 @@ class ARCEnv(BaseDiscreteActionEnv):
         info = {
             "game_id": self.game_id,
             "guid": self.current_guid,
-            "score": frame.score,
-            "state": frame.state,
-            "won": frame.state == "WIN"
+            "score": 0,
+            "state": "NOT_PLAYED",
+            "won": False
         }
         
         return obs, info
