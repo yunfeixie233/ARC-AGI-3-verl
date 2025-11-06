@@ -16,6 +16,7 @@
 import time
 import random
 import logging
+import copy
 import numpy as np
 from dataclasses import dataclass, field
 from typing import List, Dict, Tuple, Optional, Any
@@ -257,7 +258,8 @@ class EnvironmentSynchronizer:
             env_manager: ARCEnvironmentManager instance
             training_step: Current training step
         """
-        source_sequence = self._action_sequences[source_env_id]
+        # Deep copy source sequence immediately to avoid mutations during sync
+        source_sequence = copy.deepcopy(self._action_sequences[source_env_id])
         expected_score = self._current_scores[source_env_id]
         expected_state = self._current_states[source_env_id]
         source_memory_length = env_manager.memory.get_memory_length(source_env_id)
@@ -324,7 +326,8 @@ class EnvironmentSynchronizer:
         
         self._current_scores[target_env_id] = final_score
         self._current_states[target_env_id] = final_state
-        self._action_sequences[target_env_id] = source_sequence.copy()
+        # Deep copy to avoid shared references between environments
+        self._action_sequences[target_env_id] = copy.deepcopy(source_sequence)
         
         sync_record = SyncRecord(
             training_step=training_step,
