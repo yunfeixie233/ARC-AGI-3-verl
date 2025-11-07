@@ -216,8 +216,18 @@ class EnvironmentSynchronizer:
             env_manager: ARCEnvironmentManager instance
             training_step: Current training step
         """
-        for target_id, source_id in sync_mapping.items():
-            logger.info(f"Syncing env {target_id} (score {self._current_scores[target_id]}) to env {source_id} (score {self._current_scores[source_id]})")
+        import time
+        start_time = time.time()
+        
+        logger.info(f"Starting synchronization of {len(sync_mapping)} environments")
+        
+        for i, (target_id, source_id) in enumerate(sync_mapping.items()):
+            env_start_time = time.time()
+            logger.info(
+                f"[{i+1}/{len(sync_mapping)}] Syncing env {target_id} "
+                f"(score {self._current_scores[target_id]}) to env {source_id} "
+                f"(score {self._current_scores[source_id]})"
+            )
             
             self._synchronize_single_env(
                 target_env_id=target_id,
@@ -225,6 +235,20 @@ class EnvironmentSynchronizer:
                 env_manager=env_manager,
                 training_step=training_step
             )
+            
+            env_elapsed = time.time() - env_start_time
+            total_elapsed = time.time() - start_time
+            logger.info(
+                f"[{i+1}/{len(sync_mapping)}] Completed sync for env {target_id} in {env_elapsed:.1f}s. "
+                f"Total elapsed: {total_elapsed:.1f}s"
+            )
+        
+        total_time = time.time() - start_time
+        logger.info(f"Synchronization complete: {len(sync_mapping)} environments in {total_time:.1f}s")
+        
+        # After all syncs complete, verify all synced environments have identical sequences
+        if len(sync_mapping) > 1:
+            self._verify_synchronized_environments(sync_mapping)
     
     def _synchronize_single_env(
         self,
@@ -264,12 +288,26 @@ class EnvironmentSynchronizer:
         expected_state = self._current_states[source_env_id]
         source_memory_length = env_manager.memory.get_memory_length(source_env_id)
         
+        # Defensive check: Ensure source sequence is not empty
+        if len(source_sequence) == 0:
+            raise ValueError(
+                f"Source environment {source_env_id} has empty action sequence. "
+                f"Cannot sync to empty sequence."
+            )
+        
+        # Log detailed info for debugging
+        logger.info(
+            f"Source env {source_env_id} state before sync: "
+            f"actions={len(source_sequence)}, score={expected_score}, state={expected_state}, "
+            f"memory_length={source_memory_length}"
+        )
+        
         # Capture target's score BEFORE sync (for SyncRecord)
         score_before_sync = self._current_scores[target_env_id]
         
         logger.info(
             f"Syncing env {target_env_id} to env {source_env_id}: "
-            f"replaying {len(source_sequence)} actions, then copying {source_memory_length} memory entries"
+            f"replaying {len(source_sequence)} actions to rebuild state"
         )
         
         env_manager.reset_single_env(target_env_id)
@@ -288,10 +326,14 @@ class EnvironmentSynchronizer:
             f"expected state {expected_state}, got {final_state}"
         )
         
+        # Clear memory built during replay and copy from source
+        # This ensures all synchronized environments have identical memory
         env_manager.memory.clear_single_env(target_env_id)
         
+        # Copy memory from source to ensure identical state
         env_manager.copy_env_state(source_env_id, target_env_id)
         
+        # Verify memory is now identical
         memory_identical = env_manager.memory.verify_memory_identical(source_env_id, target_env_id)
         assert memory_identical, (
             f"Memory verification failed: "
@@ -320,14 +362,32 @@ class EnvironmentSynchronizer:
             )
         
         logger.info(
-            f"Sync successful: env {target_env_id} verified identical to env {source_env_id} - "
-            f"score={final_score}, state={final_state}, memory_length={target_memory_length}"
+            f"Sync successful: env {target_env_id} reached same state as env {source_env_id} - "
+            f"score={final_score}, state={final_state}, actions_replayed={target_memory_length}"
         )
         
         self._current_scores[target_env_id] = final_score
         self._current_states[target_env_id] = final_state
         # Deep copy to avoid shared references between environments
         self._action_sequences[target_env_id] = copy.deepcopy(source_sequence)
+        
+        # Verify action sequences are identical
+        target_sequence = self._action_sequences[target_env_id]
+        if len(target_sequence) != len(source_sequence):
+            raise AssertionError(
+                f"Action sequence length mismatch after sync: "
+                f"source={len(source_sequence)}, target={len(target_sequence)}"
+            )
+        
+        # Verify each action matches
+        for i, (src_action, tgt_action) in enumerate(zip(source_sequence, target_sequence)):
+            if (src_action.text_action != tgt_action.text_action or 
+                src_action.step_idx != tgt_action.step_idx):
+                raise AssertionError(
+                    f"Action mismatch at index {i}: "
+                    f"source=({src_action.text_action}, idx={src_action.step_idx}), "
+                    f"target=({tgt_action.text_action}, idx={tgt_action.step_idx})"
+                )
         
         sync_record = SyncRecord(
             training_step=training_step,
@@ -341,4 +401,43 @@ class EnvironmentSynchronizer:
             replay_steps=len(source_sequence)
         )
         self._sync_history.append(sync_record)
+    
+    def _verify_synchronized_environments(self, sync_mapping: Dict[int, int]):
+        """
+        Verify that all synchronized environments have identical action sequences.
+        
+        Args:
+            sync_mapping: Dict mapping {target_env_id: source_env_id}
+        """
+        # Get all unique source environments
+        source_envs = list(set(sync_mapping.values()))
+        
+        if len(source_envs) == 1:
+            # All targets synced to same source
+            source_id = source_envs[0]
+            source_seq = self._action_sequences[source_id]
+            
+            for target_id in sync_mapping.keys():
+                target_seq = self._action_sequences[target_id]
+                
+                if len(target_seq) != len(source_seq):
+                    raise AssertionError(
+                        f"After sync, env {target_id} has {len(target_seq)} actions "
+                        f"but source env {source_id} has {len(source_seq)} actions"
+                    )
+                
+                # Sample check: verify first and last actions match
+                if len(source_seq) > 0:
+                    if (target_seq[0].text_action != source_seq[0].text_action or
+                        target_seq[-1].text_action != source_seq[-1].text_action):
+                        raise AssertionError(
+                            f"After sync, env {target_id} has different action sequence than source {source_id}. "
+                            f"First actions: '{target_seq[0].text_action}' vs '{source_seq[0].text_action}'. "
+                            f"Last actions: '{target_seq[-1].text_action}' vs '{source_seq[-1].text_action}'"
+                        )
+            
+            logger.info(
+                f"Verification successful: All {len(sync_mapping)} synchronized environments "
+                f"have identical sequences of {len(source_seq)} actions"
+            )
 

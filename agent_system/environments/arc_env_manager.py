@@ -13,12 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import List, Tuple, Dict, Any
+from typing import List, Tuple, Dict, Any, Optional
 import numpy as np
 import re
+import logging
 from agent_system.environments.base import EnvironmentManagerBase, to_numpy
 from agent_system.memory import SimpleMemory
 from agent_system.utils import FrameProcessor
+
+logger = logging.getLogger(__name__)
 
 
 class ARCEnvironmentManager(EnvironmentManagerBase):
@@ -60,7 +63,8 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         self.current_training_step = 0
         
         # Playback FPS for action replay (mimics agent.py Playback class)
-        self.playback_fps = self.config.env.get('playback_fps', 5)
+        # Default 25 FPS: safe for 2000 req/min API limit (25*60=1500 < 2000)
+        self.playback_fps = self.config.env.get('playback_fps', 25)
     
     def reset(self, kwargs):
         """Reset and handle initial RESET action for ARC-AGI.
@@ -596,7 +600,8 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         self,
         env_id: int,
         text_action: str,
-        record_to_synchronizer: bool = True
+        record_to_synchronizer: bool = True,
+        replay_step_idx: Optional[int] = None
     ) -> Tuple[Any, float, bool, Dict]:
         """
         Execute action on single environment and record to memory.
@@ -609,6 +614,8 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             text_action: Text action to execute
             record_to_synchronizer: If True, record action to synchronizer (default: True)
                                     Set to False during replay to avoid duplicate recording
+            replay_step_idx: If provided, use this step_idx instead of calculating from memory length
+                             (used during synchronization replay to maintain original indices)
             
         Returns:
             (obs, reward, done, info)
@@ -628,7 +635,11 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         score_before = self.previous_info_list[env_id]['score'] if self.previous_info_list and len(self.previous_info_list) > env_id else 0
         
         # Calculate step_idx BEFORE storing to memory (index of current step being recorded)
-        step_idx = len(self.memory[env_id]) if self.memory._data else 0
+        # During replay, use the provided step_idx to maintain consistency
+        if replay_step_idx is not None:
+            step_idx = replay_step_idx
+        else:
+            step_idx = len(self.memory[env_id]) if self.memory._data else 0
         
         obs, reward, done, info = self.envs.step_single_env(env_id, action, action_data)
         
@@ -702,10 +713,12 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             loop_start_time = time.time()
             
             # Don't record to synchronizer during replay (actions already recorded)
+            # Pass the original step_idx to maintain consistency
             obs, reward, done, info = self.step_single_env_with_memory(
                 env_id=env_id,
                 text_action=action_record.text_action,
-                record_to_synchronizer=False
+                record_to_synchronizer=False,
+                replay_step_idx=action_record.step_idx
             )
             final_score = info['score']
             final_state = info['state']
@@ -723,20 +736,22 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         Copy memory from source environment to target environment.
         
         Only copies memory (action history). Does NOT copy observations or other state
-        variables because those should match the target's actual API state after replay.
+        variables because those must match the target's actual API state after replay.
         
         After replay:
         - Target's API state matches source (verified by score/state)
-        - Target's observations come from target's API (correct)
+        - Target's observations come from target's API during replay (correct)
         - Target's memory should match source's memory (copied here)
         
         This ensures:
-        - Memory is identical (user requirement)
-        - Observations match target's API state (consistency)
+        - Memory is identical (for history context in prompts)
+        - Observations match each environment's actual API state (consistency)
+        - Scores and states are verified to match (validated during sync)
         
         Args:
             source_env_id: Environment index to copy from
             target_env_id: Environment index to copy to
         """
+        # Only copy memory - observations must come from each env's own API
         self.memory.copy_memory(source_env_id, target_env_id)
 
