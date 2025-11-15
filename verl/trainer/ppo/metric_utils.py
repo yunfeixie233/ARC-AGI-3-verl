@@ -182,6 +182,9 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> Dict[str,
         "episode/length/min": 
             batch.non_tensor_batch["episode_lengths"][unique_idx].min().item(),
         **({f"episode/{k}": v[0].item() for k, v in batch.non_tensor_batch.items() if "success_rate" in k}),
+        **({f"episode/{k}": v[0] if not hasattr(v[0], 'item') else v[0].item() 
+            for k, v in batch.non_tensor_batch.items() 
+            if k in {'no_change_ratio', 'no_change_frames_total', 'total_frames'}}),
     }
     return metrics
 

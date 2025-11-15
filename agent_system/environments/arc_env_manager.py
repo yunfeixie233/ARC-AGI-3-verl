@@ -156,6 +156,7 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         and if so, sends RESET action instead of using LLM-generated action.
         """
         actions, valids, action_data_list = self.projection_f(text_actions)
+        executed_text_actions = list(text_actions)
         
         # Get scores before stepping (for synchronizer)
         scores_before = [info['score'] for info in self.previous_info_list] if self.previous_info_list else [0] * len(text_actions)
@@ -165,6 +166,7 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
                 actions[i] = 0
                 action_data_list[i] = None
                 valids[i] = True
+                executed_text_actions[i] = "RESET"
         
         # Calculate step_idx BEFORE storing to memory (index of current step being recorded)
         step_indices = [len(self.memory[i]) if self.memory._data else 0 for i in range(len(text_actions))]
@@ -176,14 +178,14 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         # It contains the observation from BEFORE this action was taken
         # text_actions contains the action that was just executed
         # Compare previous and current observations to mark action validity
-        self._store_memory_based_on_mode(text_actions, self.pre_obs, self.current_obs, next_obs_list)
+        self._store_memory_based_on_mode(executed_text_actions, self.pre_obs, self.current_obs, next_obs_list)
         
         # Record actions to synchronizer if enabled
         if self.synchronizer is not None:
             for i in range(len(text_actions)):
                 self.synchronizer.record_action(
                     env_id=i,
-                    text_action=text_actions[i],
+                    text_action=executed_text_actions[i],
                     action_id=actions[i],
                     action_data=action_data_list[i],
                     score_before=scores_before[i],
@@ -195,6 +197,7 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         
         for i, info in enumerate(info_list):
             info['is_action_valid'] = valids[i]
+            info['executed_action'] = executed_text_actions[i]
         
         next_observations = self._format_observations(next_obs_list, info_list)
         
@@ -571,24 +574,20 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         """
         Reset a single environment (for synchronization).
         
-        NOTE: This only opens a new scorecard. It does NOT send RESET action.
-        The RESET action will come from replaying the action sequence, which
-        includes the initial RESET as its first action (uniform handling).
-        
         Args:
             env_id: Environment index to reset
             
         Returns:
             (obs, info) for the reset environment
         """
-        # ARCEnv.reset() only opens scorecard, doesn't send RESET to API
-        # The RESET will come from replay_actions_on_env() as the first action
+        # ARCEnv.reset() only opens the scorecard; the replayed RESET action
+        # will start the game and record the first step just like the source run.
         obs, info = self.envs.reset_single_env(env_id)
-        
+
         self.current_obs[env_id] = obs
         self.current_states[env_id] = info['state']
         self.previous_info_list[env_id] = info
-        
+
         if self.memory_store_mode == 'response':
             self.pre_obs[env_id] = self._build_text_only_obs([obs], [info])[0]
         elif self.memory_store_mode == 'component':

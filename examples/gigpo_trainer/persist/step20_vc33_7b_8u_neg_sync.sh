@@ -85,8 +85,10 @@ python3 -m verl.trainer.main_ppo \
     +env.memory_store_mode='component' \
     ++env.history_length=5 \
     +env.enable_persistence=true \
-    +env.enable_no_progress_penalty=true \
-    +env.no_progress_penalty_value=-0.1 \
+    +env.enable_no_passing_penalty=true \
+    +env.no_passing_penalty_value=-0.1 \
+    +env.enable_no_change_penalty=true \
+    +env.no_change_penalty_value=-0.1 \
     +env.enable_sync=true \
     +env.sync_score_gap=1 \
     +env.sync_strategy='random' \

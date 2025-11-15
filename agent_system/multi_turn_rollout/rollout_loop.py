@@ -470,7 +470,14 @@ class TrajectoryCollector:
                 wandb_image = wandb.Image(obs_image) if obs_image is not None else None
                 
                 # Format success metrics
-                success_metrics_str = ", ".join([f"{k}: {float(v[traj_idx]):.4f}" for k, v in success.items()])
+                success_metrics = []
+                for k, v in success.items():
+                    if isinstance(v, np.ndarray):
+                        value = float(v[traj_idx])
+                    else:
+                        value = float(v)
+                    success_metrics.append(f"{k}: {value:.4f}")
+                success_metrics_str = ", ".join(success_metrics)
                 
                 # Create table row for this step
                 step_data.append([
@@ -527,7 +534,14 @@ class TrajectoryCollector:
                 wandb_image = wandb.Image(obs_image) if obs_image is not None else None
                 
                 # Format success metrics
-                success_metrics_str = ", ".join([f"{k}: {float(v[traj_idx]):.4f}" for k, v in success.items()])
+                success_metrics = []
+                for k, v in success.items():
+                    if isinstance(v, np.ndarray):
+                        value = float(v[traj_idx])
+                    else:
+                        value = float(v)
+                    success_metrics.append(f"{k}: {value:.4f}")
+                success_metrics_str = ", ".join(success_metrics)
                 
                 # Create table row for this step
                 step_data.append([
@@ -572,8 +586,14 @@ class TrajectoryCollector:
             return None
 
         success_rate = {}
+        scalar_metrics = {'no_change_ratio', 'no_change_frames_total', 'total_frames'}
         for key, value in success.items():
-            success_rate[key] = np.mean(value)
+            if key in scalar_metrics:
+                # Scalar metrics are already aggregated, don't take mean
+                success_rate[key] = value
+            else:
+                # For per-trajectory arrays, compute mean
+                success_rate[key] = np.mean(value)
         
         effective_batch = []
         for bs in range(batch_size):
@@ -672,6 +692,13 @@ class TrajectoryCollector:
                 
                 # Execute in environment (this is where projection happens and may raise ValueError)
                 next_obs, rewards, dones, infos = envs.step(text_actions)
+
+                executed_actions_available = all(isinstance(info, dict) and 'executed_action' in info for info in infos)
+                if executed_actions_available:
+                    batch_attempt.non_tensor_batch['executed_actions'] = np.array(
+                        [info['executed_action'] for info in infos],
+                        dtype=object
+                    )
                 
                 logger.info(f"Step execution succeeded on attempt {attempt}/{max_attempts}")
                 return batch_attempt, next_obs, rewards, dones, infos
@@ -872,6 +899,24 @@ class TrajectoryCollector:
                     episode_lengths=episode_lengths,
                     )
         
+        # Compute no_change_ratio metric (aggregate across all envs)
+        total_no_change_frames = 0
+        total_frames = 0
+        for env_idx in range(batch_size):
+            for step_info in total_infos[env_idx]:
+                if 'no_change_detected' in step_info:
+                    total_frames += 1
+                    if step_info['no_change_detected']:
+                        total_no_change_frames += 1
+        
+        # Compute global ratio
+        no_change_ratio = total_no_change_frames / total_frames if total_frames > 0 else 0.0
+        
+        # Add to success dict as a scalar (not per-env array)
+        success['no_change_ratio'] = no_change_ratio
+        success['no_change_frames_total'] = total_no_change_frames
+        success['total_frames'] = total_frames
+        
         # Update synchronizer with final scores if enabled
         if hasattr(envs, 'synchronizer') and envs.synchronizer is not None:
             for env_idx in range(batch_size):
@@ -989,7 +1034,27 @@ class TrajectoryCollector:
         
         total_episode_rewards = np.concatenate(total_episode_rewards, axis=0)
         total_episode_lengths = np.concatenate(total_episode_lengths, axis=0)
-        total_success = {key: np.concatenate([success[key] for success in total_success], axis=0) for key in total_success[0].keys()}
+        
+        # Aggregate success metrics - handle both per-trajectory arrays and scalar metrics
+        total_success_dict = {}
+        scalar_keys = {'no_change_ratio', 'no_change_frames_total', 'total_frames'}
+        
+        for key in total_success[0].keys():
+            if key in scalar_keys:
+                # For scalar metrics, aggregate across batches
+                if key == 'no_change_ratio':
+                    # Recompute ratio from aggregated counts
+                    total_no_change = sum(success.get('no_change_frames_total', 0) for success in total_success)
+                    total_all_frames = sum(success.get('total_frames', 0) for success in total_success)
+                    total_success_dict[key] = total_no_change / total_all_frames if total_all_frames > 0 else 0.0
+                else:
+                    # Sum the counts
+                    total_success_dict[key] = sum(success[key] for success in total_success)
+            else:
+                # For per-trajectory arrays, concatenate
+                total_success_dict[key] = np.concatenate([success[key] for success in total_success], axis=0)
+        
+        total_success = total_success_dict
         total_traj_uid = np.concatenate(total_traj_uid, axis=0)
 
         # WANDB LOGGING REMOVED: Logging now happens immediately after each batch collection

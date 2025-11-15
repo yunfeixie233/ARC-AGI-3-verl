@@ -94,8 +94,10 @@ class ARCEnv(BaseDiscreteActionEnv):
             imitation_jsonl: Path to JSONL file with expert demonstrations (optional)
             imitation_reward: Reward value for matching expert actions (default: 0.5)
             persistence_enabled: If True, environments persist across training steps (default: False)
-            enable_no_progress_penalty: If True, apply penalty when score doesn't increase (default: False)
-            no_progress_penalty_value: Penalty value when score doesn't increase (default: -0.1)
+            enable_no_passing_penalty: If True, apply penalty when score doesn't increase (default: False)
+            no_passing_penalty_value: Penalty value when score doesn't increase (default: -0.1)
+            enable_no_change_penalty: If True, apply penalty when frame doesn't change (default: False)
+            no_change_penalty_value: Penalty value when frame doesn't change (default: -0.1)
         """
         BaseDiscreteActionEnv.__init__(self)
         
@@ -107,9 +109,13 @@ class ARCEnv(BaseDiscreteActionEnv):
         self.persistence_enabled = kwargs.get('persistence_enabled', False)
         self.first_reset_done = False
         
-        # No progress penalty support
-        self.enable_no_progress_penalty = kwargs.get('enable_no_progress_penalty', False)
-        self.no_progress_penalty_value = kwargs.get('no_progress_penalty_value', -0.1)
+        # No passing penalty support (when score doesn't increase)
+        self.enable_no_passing_penalty = kwargs.get('enable_no_passing_penalty', False)
+        self.no_passing_penalty_value = kwargs.get('no_passing_penalty_value', -0.1)
+        
+        # No change penalty support (when frame doesn't change)
+        self.enable_no_change_penalty = kwargs.get('enable_no_change_penalty', False)
+        self.no_change_penalty_value = kwargs.get('no_change_penalty_value', -0.1)
         # Use production server as default, like in the official docs
 
         root_url = "https://three.arcprize.org"
@@ -126,12 +132,7 @@ class ARCEnv(BaseDiscreteActionEnv):
         
         
         # Initialize API session
-        self.session = requests.Session()
-        self.session.headers.update({
-            "X-API-Key": self.api_key,
-            "Accept": "application/json",
-            "Content-Type": "application/json"
-        })
+        self._initialize_session()
         
         # Game state
         self.current_guid = None
@@ -356,8 +357,20 @@ class ARCEnv(BaseDiscreteActionEnv):
         
         return obs, info
     
+    def _initialize_session(self):
+        if hasattr(self, "session"):
+            self.session.close()
+        self.session = requests.Session()
+        self.session.headers.update({
+            "X-API-Key": self.api_key,
+            "Accept": "application/json",
+            "Content-Type": "application/json"
+        })
+
     def _open_scorecard(self):
         """Open a new scorecard session."""
+        # Recreate session to avoid any leaked state (cookies, connection pooling)
+        self._initialize_session()
         # Clear session cookies to avoid pollution from previous scorecards
         # This is critical when ARCEnv instances are reused (e.g., in Ray workers)
         # Without this, stale cookies from old scorecards can cause API errors
@@ -432,19 +445,19 @@ class ARCEnv(BaseDiscreteActionEnv):
         
         response_data = response.json()
         
-        # Get previous score before updating
+        # Get previous score and frame before updating
         prev_frame = ARCFrameData.from_dict(self.current_frame)
         prev_score = prev_frame.score
+        prev_grid = self.current_frame["frame"]
+        # Handle 3D frame format
+        if len(prev_grid) > 0 and isinstance(prev_grid[0][0], list):
+            prev_grid = prev_grid[0]
         
         # Check for imitation match: does (previous_state, action_taken) match expert demonstration?
         # Note: Action has already been executed via API, but we check the state BEFORE it was applied
         imitation_match = False
         if self.imitation_jsonl:
-            previous_grid = self.current_frame["frame"]
-            # Handle 3D frame format
-            if len(previous_grid) > 0 and isinstance(previous_grid[0][0], list):
-                previous_grid = previous_grid[0]
-            imitation_match = self._check_imitation_match(previous_grid, action, action_data)
+            imitation_match = self._check_imitation_match(prev_grid, action, action_data)
         
         # Update state using FrameData pattern
         # Use FrameData pattern like the original agent code
@@ -457,12 +470,32 @@ class ARCEnv(BaseDiscreteActionEnv):
         # Store the raw response data for compatibility
         self.current_frame = response_data
         
+        # Get current frame for comparison
+        current_grid = response_data["frame"]
+        # Handle 3D frame format
+        if len(current_grid) > 0 and isinstance(current_grid[0][0], list):
+            current_grid = current_grid[0]
+        
         # Calculate reward based on score increase
         reward = frame.score - prev_score
         
-        # Apply no progress penalty if enabled and score didn't increase
-        if self.enable_no_progress_penalty and reward == 0:
-            reward += self.no_progress_penalty_value
+        # Apply no passing penalty if enabled and score didn't increase
+        no_passing_penalty_applied = False
+        if self.enable_no_passing_penalty and reward == 0:
+            reward += self.no_passing_penalty_value
+            no_passing_penalty_applied = True
+        
+        # Check if frame changed (always check for metrics, apply penalty only if enabled)
+        no_change_penalty_applied = False
+        no_change_detected = False
+        prev_array = np.array(prev_grid)
+        current_array = np.array(current_grid)
+        if prev_array.shape == current_array.shape and prev_array.size > 0:
+            frames_identical = np.array_equal(prev_array, current_array)
+            no_change_detected = frames_identical
+            if self.enable_no_change_penalty and frames_identical:
+                reward += self.no_change_penalty_value
+                no_change_penalty_applied = True
         
         # Add imitation reward if there's a match
         if imitation_match:
@@ -476,7 +509,6 @@ class ARCEnv(BaseDiscreteActionEnv):
         
         # Build info
         score_change = frame.score - prev_score
-        no_progress_penalty_applied = self.enable_no_progress_penalty and score_change == 0
         
         info = {
             "action_is_effective": True,
@@ -486,7 +518,9 @@ class ARCEnv(BaseDiscreteActionEnv):
             "state": frame.state,
             "score_change": score_change,
             "imitation_match": imitation_match,
-            "no_progress_penalty_applied": no_progress_penalty_applied,
+            "no_passing_penalty_applied": no_passing_penalty_applied,
+            "no_change_penalty_applied": no_change_penalty_applied,
+            "no_change_detected": no_change_detected,
             "guid": self.current_guid
         }
         
