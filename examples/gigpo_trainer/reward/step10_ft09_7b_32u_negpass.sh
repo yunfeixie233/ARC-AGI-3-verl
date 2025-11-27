@@ -101,8 +101,8 @@ python3 -m verl.trainer.main_ppo \
     trainer.n_gpus_per_node=8 \
     trainer.nnodes=1 \
     trainer.save_freq=-1 \
-    trainer.test_freq=150 \
-    trainer.total_epochs=150 \
+    trainer.test_freq=500 \
+    trainer.total_epochs=500 \
     trainer.val_before_train=False \
     trainer.rollout_data_dir=./rollout_logs \
     trainer.validation_data_dir=./validation_logs $@
