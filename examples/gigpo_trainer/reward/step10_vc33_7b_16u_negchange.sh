@@ -83,6 +83,7 @@ python3 -m verl.trainer.main_ppo \
     +env.arc_mode='both' \
     +env.arc_prompt_template='ARC_AGI_BASIC_TEMPLATE' \
     +env.memory_store_mode='component' \
+    +env.history_format='v0' \
     ++env.history_length=5 \
     +env.enable_persistence=true \
     +env.enable_no_passing_penalty=false \

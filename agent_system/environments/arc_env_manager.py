@@ -258,10 +258,15 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             # Use obs_key based on memory_store_mode (determined at initialization)
             obs_key = self._get_obs_key_for_mode()
             
+            # Get history format from config (default: v0)
+            history_format = self.config.env.get('history_format', 'v0')
+            
             memory_contexts, valid_lens = self.memory.fetch(
                 self.config.env.history_length,
                 obs_key=obs_key,
-                action_key="action"
+                action_key="action",
+                history_format=history_format,
+                response_key="response"
             )
         
         for i, (obs, info) in enumerate(zip(obs_list, info_list)):
@@ -405,7 +410,7 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         caused a valid state change (grid changed) or not (grid unchanged).
         
         Args:
-            text_actions: List of text actions taken by the agent
+            text_actions: List of text actions taken by the agent (full model response)
             pre_obs: Observations from BEFORE the actions were taken
                     (format depends on self.memory_store_mode set at initialization)
             pre_obs_list: Full observation list from BEFORE actions (contains grids)
@@ -424,12 +429,14 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             self.memory.store_single(env_id, {
                 obs_key: pre_obs[0],
                 'action': parsed_actions[0],
+                'response': text_actions[0],
                 'validity': validity_messages[0]
             })
         else:
             self.memory.store({
                 obs_key: pre_obs,
                 'action': parsed_actions,
+                'response': text_actions,
                 'validity': validity_messages
             })
     

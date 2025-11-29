@@ -81,6 +81,8 @@ class SimpleMemory(BaseMemory):
         history_length: int,
         obs_key: str = "text_obs",
         action_key: str = "action",
+        history_format: str = "v0",
+        response_key: str = "response",
     ) -> Tuple[List[str], List[int]]:
         """
         Fetch and format recent interaction history for each environment instance.
@@ -93,6 +95,15 @@ class SimpleMemory(BaseMemory):
             action_key (str, default="action"):
                 The key name used to access the action in stored records.
                 For example: "action" or "Action".
+            history_format (str, default="v0"):
+                Format mode for history output:
+                - "v0": Full format with observation, action, and validity result.
+                        Example: [Step 1 - Observation: '...', Action: '(x,y)', Result: '...']
+                - "v1": Compact format with step number, full model response, and validity result.
+                        Example: [Step 1] <think>...</think><answer>(x,y)</answer> Result: '...'
+            response_key (str, default="response"):
+                The key name used to access the full model response in stored records.
+                Used when history_format="v1".
         Returns:
             memory_contexts : List[str]
                 A list of formatted action history strings for each environment.
@@ -109,18 +120,35 @@ class SimpleMemory(BaseMemory):
             lines = []
             for j, rec in enumerate(recent):
                 step_num = start_idx + j + 1
-                act = rec[action_key]
-                obs = rec[obs_key]
                 
-                # Include validity message if available
-                if 'validity' in rec:
-                    validity = rec['validity']
-                    lines.append(
-                        f"[Step {step_num} - Observation: '{obs}', Action: '{act}', Result: '{validity}']"
-                    )
+                if history_format == "v0":
+                    # v0: Full format with observation, action, and validity
+                    act = rec[action_key]
+                    obs = rec[obs_key]
+                    
+                    if 'validity' in rec:
+                        validity = rec['validity']
+                        lines.append(
+                            f"[Step {step_num} - Observation: '{obs}', Action: '{act}', Result: '{validity}']"
+                        )
+                    else:
+                        lines.append(
+                            f"[Observation {step_num}: '{obs}', Action {step_num}: '{act}']"
+                        )
+                
+                elif history_format == "v1":
+                    # v1: Compact format with step number, full model response, and validity
+                    response = rec[response_key]
+                    if 'validity' in rec:
+                        validity = rec['validity']
+                        lines.append(f"[Step {step_num}] {response}\nResult: '{validity}'")
+                    else:
+                        lines.append(f"[Step {step_num}] {response}")
+                
                 else:
-                    lines.append(
-                        f"[Observation {step_num}: '{obs}', Action {step_num}: '{act}']"
+                    raise ValueError(
+                        f"Unknown history_format: '{history_format}'. "
+                        f"Supported formats: ['v0', 'v1']"
                     )
 
             memory_contexts.append("\n".join(lines))
