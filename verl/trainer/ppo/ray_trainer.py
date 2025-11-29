@@ -419,6 +419,7 @@ class RayPPOTrainer:
         self.envs = envs
         self.val_envs = val_envs
         self.traj_collector = traj_collector
+        self.rollout_only = self.config.trainer.get("rollout_only", False)
 
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
         assert self.hybrid_engine, "Currently, only support hybrid engine"
@@ -1038,6 +1039,46 @@ class RayPPOTrainer:
             training_step=self.global_steps
         )
 
+    def _summarize_rollout_only_metrics(self, batch: DataProto) -> Dict[str, float]:
+        """
+        Aggregate simple statistics for rollout-only mode without triggering
+        reward/advantage/gradient computation.
+        """
+        metrics: Dict[str, float] = {}
+        traj_uid = batch.non_tensor_batch.get("traj_uid")
+        if traj_uid is None:
+            return metrics
+        unique_traj_uid, unique_idx = np.unique(traj_uid, return_index=True)
+
+        def _extract(field: str) -> Optional[np.ndarray]:
+            values = batch.non_tensor_batch.get(field)
+            if values is None:
+                return None
+            arr = np.asarray(values, dtype=np.float64)
+            return arr[unique_idx]
+
+        episode_rewards = _extract("episode_rewards")
+        if episode_rewards is not None and episode_rewards.size > 0:
+            metrics["rollout_only/episode_reward_mean"] = float(np.mean(episode_rewards))
+            metrics["rollout_only/episode_reward_max"] = float(np.max(episode_rewards))
+            metrics["rollout_only/episode_reward_min"] = float(np.min(episode_rewards))
+        episode_lengths = _extract("episode_lengths")
+        if episode_lengths is not None and episode_lengths.size > 0:
+            metrics["rollout_only/episode_length_mean"] = float(np.mean(episode_lengths))
+            metrics["rollout_only/episode_length_max"] = float(np.max(episode_lengths))
+            metrics["rollout_only/episode_length_min"] = float(np.min(episode_lengths))
+        metrics["rollout_only/num_trajectories"] = float(len(unique_traj_uid))
+
+        for key, value in batch.non_tensor_batch.items():
+            if "success_rate" in key:
+                val = value[0] if isinstance(value, (list, tuple, np.ndarray)) else value
+                metrics[f"rollout_only/{key}"] = float(val if not hasattr(val, "item") else val.item())
+            if key in {"no_change_ratio", "no_change_frames_total", "total_frames"}:
+                val = value[0] if isinstance(value, (list, tuple, np.ndarray)) else value
+                metrics[f"rollout_only/{key}"] = float(val if not hasattr(val, "item") else val.item())
+
+        return metrics
+
     def fit(self):
         """
         The training loop of PPO.
@@ -1150,6 +1191,27 @@ class RayPPOTrainer:
                     # batch = batch.union(gen_batch_output)
                     del batch
                     batch = gen_batch_output
+
+                    if self.rollout_only:
+                        rollout_metrics = self._summarize_rollout_only_metrics(batch)
+                        metrics.update(rollout_metrics)
+                        metrics.update(
+                            {
+                                "training/global_step": self.global_steps,
+                                "training/epoch": epoch,
+                            }
+                        )
+                        logger.log(data=metrics, step=self.global_steps)
+                        if self.config.env.get('enable_sync', False):
+                            sync_frequency = self.config.env.get('sync_frequency', 1)
+                            if self.global_steps % sync_frequency == 0:
+                                self._execute_synchronization()
+                        progress_bar.update(1)
+                        self.global_steps += 1
+                        if is_last_step:
+                            progress_bar.close()
+                            return
+                        continue
 
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.GiGPO:
                         step_rewards_tensor = core_gigpo.compute_step_discounted_returns(
