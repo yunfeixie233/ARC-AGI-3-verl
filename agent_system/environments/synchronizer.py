@@ -426,18 +426,24 @@ class EnvironmentSynchronizer:
                         f"but source env {source_id} has {len(source_seq)} actions"
                     )
                 
-                # Sample check: verify first and last actions match
+                # COMPREHENSIVE CHECK: Verify ALL actions match (not just first and last)
+                # This catches subtle corruption in the middle of sequences
                 if len(source_seq) > 0:
-                    if (target_seq[0].text_action != source_seq[0].text_action or
-                        target_seq[-1].text_action != source_seq[-1].text_action):
-                        raise AssertionError(
-                            f"After sync, env {target_id} has different action sequence than source {source_id}. "
-                            f"First actions: '{target_seq[0].text_action}' vs '{source_seq[0].text_action}'. "
-                            f"Last actions: '{target_seq[-1].text_action}' vs '{source_seq[-1].text_action}'"
-                        )
+                    for i, (src_action, tgt_action) in enumerate(zip(source_seq, target_seq)):
+                        # Check critical fields that define action identity
+                        if (src_action.text_action != tgt_action.text_action or 
+                            src_action.action_id != tgt_action.action_id or
+                            src_action.step_idx != tgt_action.step_idx):
+                            raise AssertionError(
+                                f"After sync, env {target_id} action {i} differs from source {source_id}:\n"
+                                f"  text_action: '{src_action.text_action}' vs '{tgt_action.text_action}'\n"
+                                f"  action_id: {src_action.action_id} vs {tgt_action.action_id}\n"
+                                f"  step_idx: {src_action.step_idx} vs {tgt_action.step_idx}\n"
+                                f"  Total actions: {len(source_seq)}"
+                            )
             
             logger.info(
                 f"Verification successful: All {len(sync_mapping)} synchronized environments "
-                f"have identical sequences of {len(source_seq)} actions"
+                f"have identical sequences of {len(source_seq)} actions (all actions verified)"
             )
 
