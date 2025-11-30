@@ -101,6 +101,8 @@ class SimpleMemory(BaseMemory):
                         Example: [Step 1 - Observation: '...', Action: '(x,y)', Result: '...']
                 - "v1": Compact format with step number, full model response, and validity result.
                         Example: [Step 1] <think>...</think><answer>(x,y)</answer> Result: '...'
+                - "v2": Minimal format with step number, action (parsed), and validity result.
+                        Example: [Step 1] Action: (x,y), Result: '...'
             response_key (str, default="response"):
                 The key name used to access the full model response in stored records.
                 Used when history_format="v1".
@@ -145,10 +147,19 @@ class SimpleMemory(BaseMemory):
                     else:
                         lines.append(f"[Step {step_num}] {response}")
                 
+                elif history_format == "v2":
+                    # v2: Minimal format with step number, action (parsed), and validity
+                    act = rec[action_key]
+                    if 'validity' in rec:
+                        validity = rec['validity']
+                        lines.append(f"[Step {step_num}] Action: {act}, Result: '{validity}'")
+                    else:
+                        lines.append(f"[Step {step_num}] Action: {act}")
+                
                 else:
                     raise ValueError(
                         f"Unknown history_format: '{history_format}'. "
-                        f"Supported formats: ['v0', 'v1']"
+                        f"Supported formats: ['v0', 'v1', 'v2']"
                     )
 
             memory_contexts.append("\n".join(lines))
