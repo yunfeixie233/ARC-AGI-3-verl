@@ -42,11 +42,9 @@ python3 -m verl.trainer.main_ppo \
     data.truncation='error' \
     data.image_key=images \
     data.return_raw_chat=True \
-    actor_rollout_ref.model.path=./checkpoint/Qwen2.5-VL-32B-Instruct \
+    actor_rollout_ref.model.path=./checkpoint/Qwen2.5-VL-7B-Instruct \
     actor_rollout_ref.model.use_shm=True \
-    actor_rollout_ref.model.lora_rank=64 \
-    actor_rollout_ref.model.lora_alpha=64 \
-    actor_rollout_ref.actor.optim.lr=3e-6 \
+    actor_rollout_ref.actor.optim.lr=1e-6 \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.actor.ppo_mini_batch_size=32 \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
@@ -54,22 +52,17 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.kl_loss_coef=0.01 \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
     actor_rollout_ref.actor.freeze_vision_tower=True \
-    actor_rollout_ref.actor.fsdp_config.fsdp_size=-1 \
-    actor_rollout_ref.model.target_modules=all-linear \
-    actor_rollout_ref.model.exclude_modules='.*visual.*' \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
-    actor_rollout_ref.actor.fsdp_config.param_offload=True \
-    actor_rollout_ref.actor.fsdp_config.optimizer_offload=True \
+    actor_rollout_ref.actor.fsdp_config.param_offload=False \
+    actor_rollout_ref.actor.fsdp_config.optimizer_offload=False \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.rollout.tensor_model_parallel_size=4 \
     actor_rollout_ref.rollout.name=$ENGINE \
-    actor_rollout_ref.rollout.gpu_memory_utilization=0.3 \
+    actor_rollout_ref.rollout.gpu_memory_utilization=0.4 \
     actor_rollout_ref.rollout.max_num_batched_tokens=32768 \
     actor_rollout_ref.rollout.enable_chunked_prefill=False \
     actor_rollout_ref.rollout.enforce_eager=False \
     actor_rollout_ref.rollout.free_cache_engine=False \
-    actor_rollout_ref.rollout.load_format=safetensors \
-    actor_rollout_ref.rollout.layered_summon=True \
     actor_rollout_ref.rollout.val_kwargs.temperature=0.4 \
     actor_rollout_ref.rollout.val_kwargs.do_sample=True \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1 \
@@ -93,9 +86,9 @@ python3 -m verl.trainer.main_ppo \
     +env.history_format='v1' \
     ++env.history_length=5 \
     +env.enable_persistence=true \
-    +env.enable_no_passing_penalty=false \
-    +env.enable_no_change_penalty=true \
-    +env.no_change_penalty_value=-0.1 \
+    +env.enable_no_passing_penalty=true \
+    +env.enable_no_change_penalty=false \
+    +env.no_passing_penalty_value=-0.1 \
     +env.enable_sync=true \
     +env.sync_score_gap=1 \
     +env.sync_strategy='random' \
@@ -114,6 +107,4 @@ python3 -m verl.trainer.main_ppo \
     trainer.val_before_train=False \
     trainer.rollout_data_dir=./rollout_logs \
     trainer.validation_data_dir=./validation_logs $@
-
-
 
