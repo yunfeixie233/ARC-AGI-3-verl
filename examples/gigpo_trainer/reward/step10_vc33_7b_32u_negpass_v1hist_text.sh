@@ -24,8 +24,6 @@ mode="mean_norm" # "mean_norm" or "mean_std_norm"
 python3 -m examples.data_preprocess.prepare \
     --mode 'visual' \
     --train_data_size $train_data_size \
-    --val_data_size $val_data_size
-
 
 
 ray stop

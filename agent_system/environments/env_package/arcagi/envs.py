@@ -861,12 +861,9 @@ class ARCMultiProcessEnv(gym.Env):
 def arc_agi_projection(text_actions: List[str]) -> Tuple[List[int], List[bool], List[Optional[Dict[str, Any]]]]:
     """
     Convert text actions to ARC-AGI action format.
-    Only supports coordinate format for ACTION6 (click).
-    
-    Supports multiple coordinate formats:
-    - <answer>(x, y)</answer>
-    - (x, y)
-    - [x, y]
+    Responses must follow the structured reasoning format:
+        <think>...</think><answer>(x, y)</answer>
+    Only the coordinates inside the <answer> tags are used to build ACTION6 clicks.
     
     Returns:
         actions: List of action integers (6 for valid coordinates)
@@ -879,12 +876,24 @@ def arc_agi_projection(text_actions: List[str]) -> Tuple[List[int], List[bool], 
     
     for text in text_actions:
         # Extract content from <answer> tags first
+        think_start_idx = text.find("<think>")
+        think_end_idx = text.find("</think>")
+        if think_start_idx == -1 or think_end_idx == -1 or think_end_idx < think_start_idx:
+            raise ValueError(
+                "ARC actions must include a <think>...</think> block before the final answer."
+            )
+        
         answer_match = re.search(r'<answer>(.*?)</answer>', text, re.DOTALL)
-        if answer_match:
-            action_text = answer_match.group(1).strip()
-        else:
-            # If no answer tags found, try to parse the whole text
-            action_text = text.strip()
+        if answer_match is None:
+            raise ValueError(
+                "ARC actions must include an <answer>...</answer> block containing the final coordinates."
+            )
+        answer_start_idx = text.find("<answer>")
+        if answer_start_idx < think_end_idx:
+            raise ValueError(
+                "ARC actions must place the <answer> block after the closing </think> tag."
+            )
+        action_text = answer_match.group(1).strip()
         
         # Try multiple coordinate formats:
         # 1. Parentheses: (x, y)
@@ -900,7 +909,9 @@ def arc_agi_projection(text_actions: List[str]) -> Tuple[List[int], List[bool], 
             action_data.append({'x': x, 'y': y})
         else:
             # Invalid format - raise error immediately
-            raise ValueError(f"Invalid action format: '{action_text}'. Expected coordinate format like '(x, y)' or '[x, y]'.")
+            raise ValueError(
+                f"Invalid action format inside <answer>: '{action_text}'. Expected coordinates like '(x, y)' or '[x, y]'."
+            )
     
     return actions, valids, action_data
 
