@@ -162,7 +162,7 @@ class RLHFDataset(Dataset):
     def _build_messages(self, example: dict):
         messages: list = example.pop(self.prompt_key)
 
-        if self.image_key in example or self.video_key in example:
+        if self.processor is not None and (self.image_key in example or self.video_key in example):
             for message in messages:
                 content = message["content"]
                 content_list = []

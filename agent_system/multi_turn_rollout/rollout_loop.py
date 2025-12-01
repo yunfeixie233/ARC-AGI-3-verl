@@ -107,6 +107,7 @@ class TrajectoryCollector:
         self.config = config
         self.tokenizer = tokenizer
         self.processor = processor
+        self.force_text_only = bool(getattr(self.config.env, 'arc_text_only', False))
         
         enable_persistence = self.config.env.get('enable_persistence', False)
         if enable_persistence:
@@ -162,12 +163,15 @@ class TrajectoryCollector:
         
         # Get observation components
         obs_texts = obs['text']
-        obs_images = obs['image']
+        obs_images = obs.get('image')
         obs_anchors = obs['anchor']
         obs_text = obs_texts[item]
-        obs_image = obs_images[item] 
+        if obs_images is None:
+            obs_image = None
+        else:
+            obs_image = obs_images[item]
         obs_anchor = obs_anchors[item]
-        is_multi_modal = obs_image is not None
+        is_multi_modal = (not self.force_text_only) and (obs_image is not None)
 
         _obs_anchor = torch_to_numpy(obs_anchor, is_object=True) if isinstance(obs_anchor, torch.Tensor) else obs_anchor
 
@@ -216,9 +220,8 @@ class TrajectoryCollector:
 
             prompt_with_chat_template = prompt_with_chat_template.replace('<|placeholder|>',
                                                                             self.processor.image_token)
-
         else:
-            raise ValueError(f"Unsupported modality: is_multi_modal is {is_multi_modal}")
+            raw_prompt = prompt_with_chat_template
         
         input_ids, attention_mask = verl_F.tokenize_and_postprocess_data(prompt=prompt_with_chat_template,
                                                                             tokenizer=self.tokenizer,

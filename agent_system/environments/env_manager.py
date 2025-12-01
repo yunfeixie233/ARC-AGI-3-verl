@@ -671,6 +671,7 @@ def make_envs(config):
         from agent_system.environments.env_package.arcagi import build_arc_envs, arc_agi_projection
         # Get mode separately since it's passed as positional argument
         arc_mode = config.env.arc_mode if 'arc_mode' in config.env else 'both'
+        arc_text_only = bool(getattr(config.env, 'arc_text_only', False))
         game_id = config.env.game_id if 'game_id' in config.env else 'lp85-d265526edbaa'
         
         # Build env_kwargs with required fields
@@ -696,6 +697,8 @@ def make_envs(config):
             env_kwargs['enable_no_change_penalty'] = config.env.enable_no_change_penalty
             if 'no_change_penalty_value' in config.env:
                 env_kwargs['no_change_penalty_value'] = config.env.no_change_penalty_value
+        if arc_text_only:
+            arc_mode = 'grid'
         
         # Build training environments with persistence support
         _envs = build_arc_envs(

@@ -36,6 +36,7 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         self.initial_reset_done = False
         self.frame_processor = FrameProcessor()
         self.current_states = []
+        self.text_only_mode = bool(getattr(self.config.env, 'arc_text_only', False))
         
         # Determine memory store mode once at initialization
 
@@ -234,10 +235,17 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         image_obs = []
         anchor_obs = []
         for obs in obs_list:
-            image_obs.append(obs['image'])
-            anchor_obs.append(obs['grid'][-1])
+            image_entry, grid_entry = self._extract_image_and_grid(obs)
+            if self.text_only_mode:
+                image_obs.append(None)
+            else:
+                image_obs.append(image_entry)
+            anchor_obs.append(self._extract_anchor_from_grid(grid_entry))
         
-        image_obs = np.array(image_obs) 
+        if self.text_only_mode:
+            image_obs = np.array(image_obs, dtype=object)
+        else:
+            image_obs = np.array(image_obs)
         # Use object array for anchor_obs to handle variable grid shapes in ARC-AGI
         anchor_obs = np.array(anchor_obs, dtype=object) 
         
@@ -395,6 +403,21 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             component_contexts.append(component_context)
         
         return component_contexts
+    
+    def _extract_image_and_grid(self, obs_entry):
+        """Return image and grid components from environment observation."""
+        if isinstance(obs_entry, dict):
+            return obs_entry.get('image'), obs_entry.get('grid')
+        return None, obs_entry
+
+    def _extract_anchor_from_grid(self, grid):
+        """Derive anchor representation from grid data."""
+        if grid is None:
+            return None
+        grid_array = self._grid_to_array(grid)
+        if grid_array.ndim == 0:
+            return grid_array
+        return grid_array[-1]
     
     def _store_memory_based_on_mode(
         self, 
