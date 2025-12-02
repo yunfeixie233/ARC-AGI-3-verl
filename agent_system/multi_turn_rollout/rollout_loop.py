@@ -136,7 +136,7 @@ class TrajectoryCollector:
         for _ in range(batch_size):
             x = random.randint(0, 63)
             y = random.randint(0, 63)
-            random_actions.append(f"<answer>({x}, {y})</answer>")
+            random_actions.append(f"<think>Thinking...</think><answer>({x}, {y})</answer>")
         return random_actions
 
     def preprocess_single_sample(
@@ -842,8 +842,13 @@ class TrajectoryCollector:
             )
             
             # Store text actions for potential reuse in next step if execution fails
-            text_actions = self.tokenizer.batch_decode(batch.batch['responses'], skip_special_tokens=True)
-            previous_text_action = text_actions
+            # If fallback was used, the model's responses were invalid (missing <think> block etc.)
+            # so we must NOT use them - generate valid random actions instead
+            if 'is_fallback_action' in batch.non_tensor_batch:
+                previous_text_action = self._generate_random_valid_actions(batch_size)
+            else:
+                text_actions = self.tokenizer.batch_decode(batch.batch['responses'], skip_special_tokens=True)
+                previous_text_action = text_actions
             
             # Record actions for replay (only if ActionRecorder is enabled)
             if self.action_recorder is not None:
