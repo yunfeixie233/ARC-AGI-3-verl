@@ -365,9 +365,18 @@ class TrajectoryCollector:
         step_data = self._prepare_nested_trajectories(total_batch_list, total_infos, 
                                      episode_rewards, episode_lengths, success, 
                                      traj_uid, global_step)
-        # Check if step_data is empty - this should never happen if data collection worked correctly
+        # Check if step_data is empty - can happen if all steps used fallback (off-policy)
+        # This indicates model is not producing valid output format - warn and skip logging
         if len(step_data) == 0:
-            raise ValueError(f"No active trajectory steps to log at step {global_step}. All {len(total_batch_list)} trajectories have inactive masks.")
+            logger.warning(f"No active trajectory steps to log at step {global_step}. "
+                          f"All {len(total_batch_list)} trajectories have inactive masks (all fallback). "
+                          f"Model may not be producing valid output format.")
+            # Log minimal metrics to track this issue
+            wandb.log({
+                f"rollout_stats/all_fallback_step": 1,
+                f"rollout_stats/total_rollouts": len(total_batch_list)
+            }, step=global_step)
+            return
         
         # Create wandb table with step data (one row per step)
         columns = ["trajectory_id", "training_step", "step_number", "prompt", "action", 
@@ -639,8 +648,15 @@ class TrajectoryCollector:
             max_attempts: int = 3,
             ) -> tuple:
         """
-        Execute a complete step (generation + projection + env.step) with retry logic.
-        On failure after max attempts (e.g., invalid action format), reuse previous action.
+        Execute a complete step (generation + projection + env.step) with per-environment fallback.
+        
+        Per-environment fallback design:
+        - Format errors (missing <think> block, invalid coordinates) are handled per-environment
+        - The projection function returns fallback actions for invalid inputs (doesn't raise)
+        - Only environments with invalid actions are marked as fallback (off-policy)
+        - Valid environments proceed normally with their model-generated actions
+        
+        Retry logic is still used for actual API/network errors that affect the whole batch.
         
         Parameters:
             batch_input_padded: Padded batch input for generation
@@ -651,78 +667,95 @@ class TrajectoryCollector:
             uid_batch: Batch UIDs
             traj_uid: Trajectory UIDs
             envs: Environment manager
-            previous_text_action: Previous step's text actions to reuse on failure
-            max_attempts: Maximum retry attempts
+            previous_text_action: Previous step's text actions (unused in per-env fallback design)
+            max_attempts: Maximum retry attempts for API/network errors
         
         Returns:
             tuple: (batch, next_obs, rewards, dones, infos)
         """
+        batch_size = len(uid_batch)
         attempt = 0
         last_exception = None
-        last_batch_output = None
         
         while attempt < max_attempts:
             attempt += 1
             
-            try:
-                # Generate sequences
-                batch_output_padded = actor_rollout_wg.generate_sequences(batch_input_padded)
-                batch_output = unpad_dataproto(batch_output_padded, pad_size=pad_size)
-                last_batch_output = batch_output  # Save for potential fallback
-                
-                # Clone batch for this attempt to avoid in-place modification issues on retry
-                # batch.union() modifies in-place, so we need a fresh copy for each retry
-                batch_attempt = DataProto()
-                batch_attempt.batch = batch.batch.clone() if batch.batch is not None else None
-                batch_attempt.non_tensor_batch = {}
-                for k, v in batch.non_tensor_batch.items():
-                    if isinstance(v, np.ndarray):
-                        batch_attempt.non_tensor_batch[k] = v.copy()
-                    else:
-                        batch_attempt.non_tensor_batch[k] = v
-                batch_attempt.meta_info = batch.meta_info
-                
-                # Add metadata to batch (same as original implementation)
-                batch_attempt.non_tensor_batch['uid'] = uid_batch
-                batch_attempt.non_tensor_batch['traj_uid'] = traj_uid
-                batch_attempt = batch_attempt.union(batch_output)
-                
-                # Don't merge batch_input here - generate_sequences already provides all keys including prompts
-                # Merging batch_input would overwrite input_ids (full seq) with input_ids (prompt only)
-                
-                # Decode to text actions
-                text_actions = self.tokenizer.batch_decode(batch_attempt.batch['responses'], skip_special_tokens=True)
-                
-                # Execute in environment (this is where projection happens and may raise ValueError)
-                next_obs, rewards, dones, infos = envs.step(text_actions)
-
-                executed_actions_available = all(isinstance(info, dict) and 'executed_action' in info for info in infos)
-                if executed_actions_available:
-                    batch_attempt.non_tensor_batch['executed_actions'] = np.array(
-                        [info['executed_action'] for info in infos],
-                        dtype=object
-                    )
-                
-                logger.info(f"Step execution succeeded on attempt {attempt}/{max_attempts}")
-                return batch_attempt, next_obs, rewards, dones, infos
-                
-            except (ValueError, Exception) as e:
-                last_exception = e
-                logger.warning(f"Step execution attempt {attempt}/{max_attempts} failed: {e}")
-                if attempt >= max_attempts:
-                    break
-                continue
+            # Generate sequences
+            batch_output_padded = actor_rollout_wg.generate_sequences(batch_input_padded)
+            batch_output = unpad_dataproto(batch_output_padded, pad_size=pad_size)
+            
+            # Clone batch for this attempt
+            batch_result = DataProto()
+            batch_result.batch = batch.batch.clone() if batch.batch is not None else None
+            batch_result.non_tensor_batch = {}
+            for k, v in batch.non_tensor_batch.items():
+                if isinstance(v, np.ndarray):
+                    batch_result.non_tensor_batch[k] = v.copy()
+                else:
+                    batch_result.non_tensor_batch[k] = v
+            batch_result.meta_info = batch.meta_info
+            
+            # Add metadata to batch
+            batch_result.non_tensor_batch['uid'] = uid_batch
+            batch_result.non_tensor_batch['traj_uid'] = traj_uid
+            batch_result = batch_result.union(batch_output)
+            
+            # Decode to text actions
+            text_actions = self.tokenizer.batch_decode(batch_result.batch['responses'], skip_special_tokens=True)
+            
+            # Execute in environment
+            # Per-environment fallback: projection now handles invalid actions internally
+            # It returns fallback actions for invalid inputs and marks them in infos
+            # This call should NOT raise for format errors anymore
+            next_obs, rewards, dones, infos = envs.step(text_actions)
+            
+            # Extract per-environment fallback info
+            # 'used_fallback_action' in info indicates if projection failed and fallback was used
+            is_fallback_per_env = np.array([
+                info.get('used_fallback_action', False) if isinstance(info, dict) else False
+                for info in infos
+            ], dtype=bool)
+            
+            num_fallback = np.sum(is_fallback_per_env)
+            num_valid = batch_size - num_fallback
+            
+            # Log per-environment fallback stats
+            if num_fallback > 0:
+                error_messages = [
+                    info.get('projection_error', 'Unknown error') 
+                    for info, is_fb in zip(infos, is_fallback_per_env) 
+                    if is_fb
+                ]
+                unique_errors = list(set(error_messages))
+                logger.warning(
+                    f"Per-env fallback: {num_fallback}/{batch_size} envs used fallback actions. "
+                    f"Valid: {num_valid}. Errors: {unique_errors[:3]}..."  # Show first 3 unique errors
+                )
+            else:
+                logger.info(f"Step execution succeeded: all {batch_size} envs produced valid actions")
+            
+            # Store executed actions
+            executed_actions_available = all(isinstance(info, dict) and 'executed_action' in info for info in infos)
+            if executed_actions_available:
+                batch_result.non_tensor_batch['executed_actions'] = np.array(
+                    [info['executed_action'] for info in infos],
+                    dtype=object
+                )
+            
+            # Mark only environments that used fallback as inactive (off-policy)
+            # Environments with valid actions remain active for training
+            batch_result.non_tensor_batch['is_fallback_action'] = is_fallback_per_env
+            
+            return batch_result, next_obs, rewards, dones, infos
         
+        # This should rarely be reached now since format errors are handled per-env
+        # Only API/network errors would cause all attempts to fail
         logger.error(f"All {max_attempts} step execution attempts failed: {last_exception}")
         
-        # Fallback: reuse previous action or generate random action
-        # Keep the batch structure from last failed generation, just execute different action
-        fallback_text_actions = previous_text_action if previous_text_action is not None else self._generate_random_valid_actions(len(uid_batch))
-        fallback_type = "previous" if previous_text_action is not None else "random"
+        # Emergency fallback: generate random valid actions for all
+        fallback_text_actions = self._generate_random_valid_actions(batch_size)
         
-        logger.warning(f"Using {fallback_type} action fallback after {max_attempts} failed attempts")
-        
-        # Clone batch and use last generation's output (keep LLM responses as-is)
+        # Clone batch
         batch_fallback = DataProto()
         batch_fallback.batch = batch.batch.clone() if batch.batch is not None else None
         batch_fallback.non_tensor_batch = {}
@@ -733,18 +766,15 @@ class TrajectoryCollector:
                 batch_fallback.non_tensor_batch[k] = v
         batch_fallback.meta_info = batch.meta_info
         
-        # Add metadata
         batch_fallback.non_tensor_batch['uid'] = uid_batch
         batch_fallback.non_tensor_batch['traj_uid'] = traj_uid
-        batch_fallback = batch_fallback.union(last_batch_output)
         
-        # Execute with fallback action (different from what's in batch['responses'])
+        # Execute with fallback actions
         next_obs, rewards, dones, infos = envs.step(fallback_text_actions)
         
-        # Mark as inactive for training (off-policy data)
-        batch_size = len(uid_batch)
+        # Mark all as fallback (API error affected entire batch)
         batch_fallback.non_tensor_batch['is_fallback_action'] = np.ones(batch_size, dtype=bool)
-        logger.warning(f"Marked {fallback_type} fallback step as inactive (off-policy data)")
+        logger.warning(f"Emergency fallback: all {batch_size} envs marked as inactive due to API error")
         
         return batch_fallback, next_obs, rewards, dones, infos
 
@@ -841,14 +871,11 @@ class TrajectoryCollector:
                 max_attempts=max_retry_attempts,
             )
             
-            # Store text actions for potential reuse in next step if execution fails
-            # If fallback was used, the model's responses were invalid (missing <think> block etc.)
-            # so we must NOT use them - generate valid random actions instead
-            if 'is_fallback_action' in batch.non_tensor_batch:
-                previous_text_action = self._generate_random_valid_actions(batch_size)
-            else:
-                text_actions = self.tokenizer.batch_decode(batch.batch['responses'], skip_special_tokens=True)
-                previous_text_action = text_actions
+            # With per-environment fallback, previous_text_action is no longer needed
+            # Each env's invalid actions are handled individually by the projection function
+            # Keep model-generated text actions for reference (not used for fallback anymore)
+            text_actions = self.tokenizer.batch_decode(batch.batch['responses'], skip_special_tokens=True)
+            previous_text_action = text_actions  # Kept for backward compatibility, unused in per-env fallback
             
             # Record actions for replay (only if ActionRecorder is enabled)
             if self.action_recorder is not None:
@@ -869,11 +896,19 @@ class TrajectoryCollector:
             else:
                 batch.non_tensor_batch['is_action_valid'] = np.ones(batch_size, dtype=bool)
 
-            # Exclude fallback steps from both episode tracking and training (off-policy data)
-            if 'is_fallback_action' in batch.non_tensor_batch:
-                is_fallback = batch.non_tensor_batch['is_fallback_action']
-                active_masks = np.logical_and(active_masks, np.logical_not(is_fallback))
-                logger.info(f"Excluded {np.sum(is_fallback)} fallback steps from episode tracking and training (off-policy)")
+            # Handle fallback steps: Keep them ACTIVE for training so the model learns from format errors
+            # The invalid_action_penalty in ray_trainer.py will apply a penalty based on is_action_valid
+            # This teaches the model that invalid format = negative reward
+            # 
+            # NOTE: We do NOT exclude fallback steps from training anymore because:
+            # - Excluding them means the model never learns from format errors
+            # - The model would keep generating invalid output forever
+            # - By keeping them active with is_action_valid=False, the penalty is applied
+            is_fallback = batch.non_tensor_batch.get('is_fallback_action', np.zeros(batch_size, dtype=bool))
+            num_fallback = np.sum(is_fallback)
+            if num_fallback > 0:
+                # Log but DON'T exclude from training - let invalid_action_penalty handle it
+                logger.info(f"Per-env fallback: {num_fallback}/{batch_size} envs used fallback (will receive penalty)")
 
             # Update episode statistics for active environments (excluding fallback)
             episode_rewards[active_masks] += torch_to_numpy(rewards)[active_masks]

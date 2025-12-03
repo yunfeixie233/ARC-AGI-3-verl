@@ -858,41 +858,68 @@ class ARCMultiProcessEnv(gym.Env):
         self.close()
 
 
-def arc_agi_projection(text_actions: List[str]) -> Tuple[List[int], List[bool], List[Optional[Dict[str, Any]]]]:
+def arc_agi_projection(text_actions: List[str]) -> Tuple[List[int], List[bool], List[Optional[Dict[str, Any]]], List[str]]:
     """
     Convert text actions to ARC-AGI action format.
     Responses must follow the structured reasoning format:
         <think>...</think><answer>(x, y)</answer>
     Only the coordinates inside the <answer> tags are used to build ACTION6 clicks.
     
+    This function does NOT raise errors for invalid actions. Instead, it returns:
+    - A fallback action (random valid coordinates) for invalid inputs
+    - valid=False to indicate the action was invalid
+    - An error message describing what was wrong
+    
     Returns:
-        actions: List of action integers (6 for valid coordinates)
-        valids: List of validity flags
+        actions: List of action integers (6 for all, using fallback for invalid)
+        valids: List of validity flags (False if action format was invalid)
         action_data: List of action data (dict with x,y for ACTION6)
+        error_messages: List of error messages (empty string if valid)
     """
+    import random
+    
     actions = []
     valids = []
     action_data = []
+    error_messages = []
     
     for text in text_actions:
         # Extract content from <answer> tags first
         think_start_idx = text.find("<think>")
         think_end_idx = text.find("</think>")
-        if think_start_idx == -1 or think_end_idx == -1 or think_end_idx < think_start_idx:
-            raise ValueError(
-                "ARC actions must include a <think>...</think> block before the final answer."
-            )
         
+        # Check for <think> block
+        if think_start_idx == -1 or think_end_idx == -1 or think_end_idx < think_start_idx:
+            # Invalid: missing <think> block - use fallback
+            fallback_x, fallback_y = random.randint(0, 63), random.randint(0, 63)
+            actions.append(6)
+            valids.append(False)
+            action_data.append({'x': fallback_x, 'y': fallback_y})
+            error_messages.append("Missing <think>...</think> block before the final answer.")
+            continue
+        
+        # Check for <answer> block
         answer_match = re.search(r'<answer>(.*?)</answer>', text, re.DOTALL)
         if answer_match is None:
-            raise ValueError(
-                "ARC actions must include an <answer>...</answer> block containing the final coordinates."
-            )
+            # Invalid: missing <answer> block - use fallback
+            fallback_x, fallback_y = random.randint(0, 63), random.randint(0, 63)
+            actions.append(6)
+            valids.append(False)
+            action_data.append({'x': fallback_x, 'y': fallback_y})
+            error_messages.append("Missing <answer>...</answer> block containing the final coordinates.")
+            continue
+        
+        # Check that <answer> comes after </think>
         answer_start_idx = text.find("<answer>")
         if answer_start_idx < think_end_idx:
-            raise ValueError(
-                "ARC actions must place the <answer> block after the closing </think> tag."
-            )
+            # Invalid: <answer> before </think> - use fallback
+            fallback_x, fallback_y = random.randint(0, 63), random.randint(0, 63)
+            actions.append(6)
+            valids.append(False)
+            action_data.append({'x': fallback_x, 'y': fallback_y})
+            error_messages.append("The <answer> block must come after the closing </think> tag.")
+            continue
+        
         action_text = answer_match.group(1).strip()
         
         # Try multiple coordinate formats:
@@ -907,13 +934,16 @@ def arc_agi_projection(text_actions: List[str]) -> Tuple[List[int], List[bool], 
             actions.append(6)  # ACTION6
             valids.append(True)
             action_data.append({'x': x, 'y': y})
+            error_messages.append("")
         else:
-            # Invalid format - raise error immediately
-            raise ValueError(
-                f"Invalid action format inside <answer>: '{action_text}'. Expected coordinates like '(x, y)' or '[x, y]'."
-            )
+            # Invalid format - use fallback
+            fallback_x, fallback_y = random.randint(0, 63), random.randint(0, 63)
+            actions.append(6)
+            valids.append(False)
+            action_data.append({'x': fallback_x, 'y': fallback_y})
+            error_messages.append(f"Invalid coordinate format inside <answer>: '{action_text}'. Expected '(x, y)' or '[x, y]'.")
     
-    return actions, valids, action_data
+    return actions, valids, action_data, error_messages
 
 
 def build_arc_envs(seed=0, env_num=1, group_n=1, mode='both', 

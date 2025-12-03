@@ -41,7 +41,7 @@ def test_projection_function():
     ]
     
     for test_action in test_cases:
-        actions, valids, action_data = arc_agi_projection([test_action])
+        actions, valids, action_data, error_msgs = arc_agi_projection([test_action])
         print(f"Text: '{test_action}'")
         print(f"  -> Action: {actions[0]}, Valid: {valids[0]}, Data: {action_data[0]}")
         print()

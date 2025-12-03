@@ -155,8 +155,14 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         
         Mimics random_agent logic: checks if state is NOT_PLAYED or GAME_OVER,
         and if so, sends RESET action instead of using LLM-generated action.
+        
+        Per-environment fallback: If an action has invalid format (e.g., missing <think> block),
+        the projection function returns a fallback action for that specific environment.
+        The validity info is passed through to infos for tracking.
         """
-        actions, valids, action_data_list = self.projection_f(text_actions)
+        # Projection now returns 4 values: actions, valids, action_data_list, error_messages
+        # It does NOT raise errors - instead returns fallback actions with valid=False
+        actions, valids, action_data_list, error_messages = self.projection_f(text_actions)
         executed_text_actions = list(text_actions)
         
         # Get scores before stepping (for synchronizer)
@@ -167,6 +173,7 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
                 actions[i] = 0
                 action_data_list[i] = None
                 valids[i] = True
+                error_messages[i] = ""  # RESET is valid, clear any projection error
                 executed_text_actions[i] = "RESET"
         
         # Calculate step_idx BEFORE storing to memory (index of current step being recorded)
@@ -199,6 +206,8 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         for i, info in enumerate(info_list):
             info['is_action_valid'] = valids[i]
             info['executed_action'] = executed_text_actions[i]
+            info['projection_error'] = error_messages[i] if error_messages[i] else None
+            info['used_fallback_action'] = not valids[i]  # True if projection failed and fallback was used
         
         next_observations = self._format_observations(next_obs_list, info_list)
         
@@ -654,12 +663,15 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             action = 0
             action_data = None
             valid = True
+            error_msg = None
         else:
             # Normal action projection for ACTION6 (click coordinates)
-            actions, valids, action_data_list = self.projection_f([text_action])
+            # Projection now returns 4 values and doesn't raise errors
+            actions, valids, action_data_list, error_messages = self.projection_f([text_action])
             action = actions[0]
             action_data = action_data_list[0]
             valid = valids[0]
+            error_msg = error_messages[0] if error_messages[0] else None
         
         score_before = self.previous_info_list[env_id]['score'] if self.previous_info_list and len(self.previous_info_list) > env_id else 0
         

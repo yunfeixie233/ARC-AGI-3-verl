@@ -46,16 +46,21 @@ obs, reward, done, info = env.step(action_id)
 ```python
 from agent_system.environments.env_package.arcagi import arc_agi_projection
 
-# Parse text actions - supports multiple formats
+# Parse text actions - requires <think>...</think><answer>(x, y)</answer> format
 text_actions = [
-    "<answer>(4, 32)</answer>",  # With answer tags
-    "(10, 20)",                 # Just coordinates
-    "[15, 25]"                  # Square brackets
+    "<think>Analyzing...</think><answer>(4, 32)</answer>",
+    "<think>The target is at position 10,20</think><answer>(10, 20)</answer>",
 ]
-actions, valids, action_data = arc_agi_projection(text_actions)
+# Returns 4 values: actions, valids, action_data, error_messages
+# Invalid actions get fallback values instead of raising errors
+actions, valids, action_data, error_msgs = arc_agi_projection(text_actions)
 
 # Execute the action with coordinates
 obs, reward, done, info = env.step(actions[0], action_data[0])
+
+# Check if action was valid
+if not valids[0]:
+    print(f"Action was invalid: {error_msgs[0]}")
 ```
 
 ## Observation Modes

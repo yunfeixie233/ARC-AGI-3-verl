@@ -59,8 +59,8 @@ def main():
     save_image(obs['image'], 0)
     
     # Test text action parsing
-    test_actions = ["click at (4, 32)"]
-    actions, valids, action_data = arc_agi_projection(test_actions)
+    test_actions = ["<think>Test</think><answer>(4, 32)</answer>"]
+    actions, valids, action_data, error_msgs = arc_agi_projection(test_actions)
     print(f"\nParsed action: {test_actions[0]}")
     print(f"  Action ID: {actions[0]}")
     print(f"  Valid: {valids[0]}")
