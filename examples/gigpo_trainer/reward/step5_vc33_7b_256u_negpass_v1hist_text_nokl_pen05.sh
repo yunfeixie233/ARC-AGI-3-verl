@@ -74,7 +74,7 @@ python3 -m verl.trainer.main_ppo \
     algorithm.gigpo.mode=$mode \
     env.env_name=arc-agi-3 \
     env.seed=0 \
-    env.max_steps=3 \
+    env.max_steps=5 \
     env.rollout.n=$group_size \
     +env.arc_mode='both' \
     +env.arc_text_only=true \
