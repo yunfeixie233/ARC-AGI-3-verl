@@ -103,6 +103,8 @@ python3 -m verl.trainer.main_ppo \
     trainer.total_epochs=150 \
     trainer.val_before_train=False \
     trainer.rollout_data_dir=./rollout_logs \
+    +algorithm.enable_no_change_retry=true \
+    +algorithm.max_no_change_retry_attempts=3 \
     trainer.validation_data_dir=./validation_logs $@
 
 

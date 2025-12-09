@@ -278,13 +278,29 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             # Get history format from config (default: v0)
             history_format = self.config.env.get('history_format', 'v0')
             
-            memory_contexts, valid_lens = self.memory.fetch(
-                self.config.env.history_length,
-                obs_key=obs_key,
-                action_key="action",
-                history_format=history_format,
-                response_key="response"
-            )
+            # Get history type from config (default: 'all')
+            # 'all': include latest N entries (original behavior)
+            # 'valid': only include entries where action caused frame change
+            history_type = self.config.env.get('history_type', 'all')
+            
+            if history_type == 'valid':
+                # Filter to only include entries where frame changed
+                memory_contexts, valid_lens = self._fetch_valid_history(
+                    history_length=self.config.env.history_length,
+                    history_format=history_format,
+                    obs_key=obs_key,
+                    action_key="action",
+                    response_key="response"
+                )
+            else:
+                # Default: include latest N entries
+                memory_contexts, valid_lens = self.memory.fetch(
+                    self.config.env.history_length,
+                    obs_key=obs_key,
+                    action_key="action",
+                    history_format=history_format,
+                    response_key="response"
+                )
         
         for i, (obs, info) in enumerate(zip(obs_list, info_list)):
             if isinstance(obs, dict) and 'grid' in obs:
@@ -594,6 +610,97 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
                 f"Supported modes: ['response', 'component']"
             )
     
+    def _fetch_valid_history(
+        self,
+        history_length: int,
+        history_format: str,
+        obs_key: str,
+        action_key: str = "action",
+        response_key: str = "response"
+    ) -> Tuple[List[str], List[int]]:
+        """
+        Fetch history entries where the action caused a frame change (valid actions only).
+        
+        This is ARC-specific filtering that only includes steps where the grid state
+        actually changed after executing the action.
+        
+        Args:
+            history_length: Maximum number of valid entries to retrieve per environment
+            history_format: Format mode for history output ('v0', 'v1', 'v2')
+            obs_key: Key for observation in stored records
+            action_key: Key for action in stored records
+            response_key: Key for full model response in stored records
+            
+        Returns:
+            memory_contexts: List of formatted history strings for each environment
+            valid_lengths: List of actual number of valid history entries per environment
+        """
+        memory_contexts = []
+        valid_lengths = []
+        
+        for env_idx in range(self.memory.batch_size):
+            all_records = self.memory[env_idx]
+            
+            # Filter to only records where action was effective (frame changed)
+            valid_records = []
+            valid_original_indices = []
+            for idx, rec in enumerate(all_records):
+                validity = rec.get('validity', '')
+                if 'Action was effective' in validity:
+                    valid_records.append(rec)
+                    valid_original_indices.append(idx)
+            
+            # Take the last history_length valid entries
+            recent_valid = valid_records[-history_length:]
+            recent_indices = valid_original_indices[-history_length:]
+            valid_len = len(recent_valid)
+            
+            # Format the entries (similar to SimpleMemory.fetch logic)
+            lines = []
+            for j, rec in enumerate(recent_valid):
+                # Use original step number (1-indexed)
+                step_num = recent_indices[j] + 1
+                
+                if history_format == "v0":
+                    act = rec[action_key]
+                    obs = rec[obs_key]
+                    if 'validity' in rec:
+                        validity = rec['validity']
+                        lines.append(
+                            f"[Step {step_num} - Observation: '{obs}', Action: '{act}', Result: '{validity}']"
+                        )
+                    else:
+                        lines.append(
+                            f"[Observation {step_num}: '{obs}', Action {step_num}: '{act}']"
+                        )
+                
+                elif history_format == "v1":
+                    response = rec[response_key]
+                    if 'validity' in rec:
+                        validity = rec['validity']
+                        lines.append(f"[Step {step_num}] {response}\nResult: '{validity}'")
+                    else:
+                        lines.append(f"[Step {step_num}] {response}")
+                
+                elif history_format == "v2":
+                    act = rec[action_key]
+                    if 'validity' in rec:
+                        validity = rec['validity']
+                        lines.append(f"[Step {step_num}] Action: {act}, Result: '{validity}'")
+                    else:
+                        lines.append(f"[Step {step_num}] Action: {act}")
+                
+                else:
+                    raise ValueError(
+                        f"Unknown history_format: '{history_format}'. "
+                        f"Supported formats: ['v0', 'v1', 'v2']"
+                    )
+            
+            memory_contexts.append("\n".join(lines))
+            valid_lengths.append(valid_len)
+        
+        return memory_contexts, valid_lengths
+    
     def _process_batch(self, batch_idx, total_batch_list, total_infos, success):
         """Process batch results for success metrics."""
         for i in reversed(range(len(total_batch_list[batch_idx]))):
@@ -639,7 +746,9 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         env_id: int,
         text_action: str,
         record_to_synchronizer: bool = True,
-        replay_step_idx: Optional[int] = None
+        replay_step_idx: Optional[int] = None,
+        replay_action_id: Optional[int] = None,
+        replay_action_data: Optional[Dict] = None
     ) -> Tuple[Any, float, bool, Dict]:
         """
         Execute action on single environment and record to memory.
@@ -654,12 +763,22 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
                                     Set to False during replay to avoid duplicate recording
             replay_step_idx: If provided, use this step_idx instead of calculating from memory length
                              (used during synchronization replay to maintain original indices)
+            replay_action_id: If provided, use this action_id directly (skip projection)
+                              This ensures deterministic replay using the exact same action
+            replay_action_data: If provided, use this action_data directly (skip projection)
+                                This ensures deterministic replay using the exact same action data
             
         Returns:
             (obs, reward, done, info)
         """
+        # During replay with stored action data, use it directly (skip projection)
+        if replay_action_id is not None:
+            action = replay_action_id
+            action_data = replay_action_data
+            valid = True
+            error_msg = None
         # Special handling for RESET action (recorded during initial reset)
-        if text_action == "RESET":
+        elif text_action == "RESET":
             action = 0
             action_data = None
             valid = True
@@ -754,12 +873,15 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             loop_start_time = time.time()
             
             # Don't record to synchronizer during replay (actions already recorded)
-            # Pass the original step_idx to maintain consistency
+            # Pass the original step_idx, action_id, and action_data to maintain consistency
+            # Using stored action_id/action_data ensures deterministic replay without re-projection
             obs, reward, done, info = self.step_single_env_with_memory(
                 env_id=env_id,
                 text_action=action_record.text_action,
                 record_to_synchronizer=False,
-                replay_step_idx=action_record.step_idx
+                replay_step_idx=action_record.step_idx,
+                replay_action_id=action_record.action_id,
+                replay_action_data=action_record.action_data
             )
             final_score = info['score']
             final_state = info['state']

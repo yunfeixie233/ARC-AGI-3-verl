@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
 import torch
 import numpy as np
 from tensordict import TensorDict
@@ -746,6 +747,8 @@ class TrajectoryCollector:
             uid_batch: np.ndarray,
             traj_uid: np.ndarray,
             envs,
+            gen_batch: DataProto,
+            obs: Dict,
             previous_text_action: List[str] = None,
             max_attempts: int = 3,
             ) -> tuple:
@@ -758,6 +761,11 @@ class TrajectoryCollector:
         - Only environments with invalid actions are marked as fallback (off-policy)
         - Valid environments proceed normally with their model-generated actions
         
+        No-change retry design:
+        - After env.step(), check if any environment has no_change_detected=True
+        - For those environments, add feedback to observation and retry generation
+        - Controlled by algorithm.enable_no_change_retry and algorithm.max_no_change_retry_attempts
+        
         Retry logic is still used for actual API/network errors that affect the whole batch.
         
         Parameters:
@@ -769,6 +777,8 @@ class TrajectoryCollector:
             uid_batch: Batch UIDs
             traj_uid: Trajectory UIDs
             envs: Environment manager
+            gen_batch: Original generation batch (needed for re-preprocessing on retry)
+            obs: Current observations (needed for re-preprocessing on retry)
             previous_text_action: Previous step's text actions (unused in per-env fallback design)
             max_attempts: Maximum retry attempts for API/network errors
         
@@ -779,23 +789,50 @@ class TrajectoryCollector:
         attempt = 0
         last_exception = None
         
+        logger.warning(f"[NO_CHANGE_RETRY] _execute_step_with_retry called, batch_size={batch_size}")
+        
+        # Get no-change retry config (use hasattr + direct access like other config reads)
+        if hasattr(self.config.algorithm, 'enable_no_change_retry'):
+            enable_no_change_retry = self.config.algorithm.enable_no_change_retry
+        else:
+            enable_no_change_retry = False
+        
+        if hasattr(self.config.algorithm, 'max_no_change_retry_attempts'):
+            max_no_change_retry_attempts = self.config.algorithm.max_no_change_retry_attempts
+        else:
+            max_no_change_retry_attempts = 1
+        
+        # Debug: log config values (use warning level for visibility in Ray workers)
+        logger.warning(
+            f"[NO_CHANGE_RETRY] Config: enable={enable_no_change_retry}, "
+            f"max_attempts={max_no_change_retry_attempts}, "
+            f"has_enable_attr={hasattr(self.config.algorithm, 'enable_no_change_retry')}, "
+            f"has_max_attr={hasattr(self.config.algorithm, 'max_no_change_retry_attempts')}"
+        )
+        
+        # Track current batch_input_padded and pad_size (may be updated during no-change retry)
+        current_batch_input_padded = batch_input_padded
+        current_pad_size = pad_size
+        current_batch = batch
+        current_obs = obs
+        
         while attempt < max_attempts:
             attempt += 1
             
-            # Generate sequences
-            batch_output_padded = actor_rollout_wg.generate_sequences(batch_input_padded)
-            batch_output = unpad_dataproto(batch_output_padded, pad_size=pad_size)
+            # Generate sequences (first attempt for all envs)
+            batch_output_padded = actor_rollout_wg.generate_sequences(current_batch_input_padded)
+            batch_output = unpad_dataproto(batch_output_padded, pad_size=current_pad_size)
             
             # Clone batch for this attempt
             batch_result = DataProto()
-            batch_result.batch = batch.batch.clone() if batch.batch is not None else None
+            batch_result.batch = current_batch.batch.clone() if current_batch.batch is not None else None
             batch_result.non_tensor_batch = {}
-            for k, v in batch.non_tensor_batch.items():
+            for k, v in current_batch.non_tensor_batch.items():
                 if isinstance(v, np.ndarray):
                     batch_result.non_tensor_batch[k] = v.copy()
                 else:
                     batch_result.non_tensor_batch[k] = v
-            batch_result.meta_info = batch.meta_info
+            batch_result.meta_info = current_batch.meta_info
             
             # Add metadata to batch
             batch_result.non_tensor_batch['uid'] = uid_batch
@@ -805,11 +842,187 @@ class TrajectoryCollector:
             # Decode to text actions
             text_actions = self.tokenizer.batch_decode(batch_result.batch['responses'], skip_special_tokens=True)
             
-            # Execute in environment
+            # Execute in environment (batch step for first attempt)
             # Per-environment fallback: projection now handles invalid actions internally
             # It returns fallback actions for invalid inputs and marks them in infos
-            # This call should NOT raise for format errors anymore
             next_obs, rewards, dones, infos = envs.step(text_actions)
+            
+            # No-change retry loop: only retry specific envs that had no change
+            if enable_no_change_retry:
+                # Convert to lists for per-env updates, ensuring text values are Python strings
+                next_obs_list = {}
+                for k, v in next_obs.items():
+                    if isinstance(v, (list, np.ndarray)):
+                        if k == 'text':
+                            next_obs_list[k] = [str(item) for item in v]
+                        else:
+                            next_obs_list[k] = list(v)
+                    else:
+                        next_obs_list[k] = v
+                rewards_list = list(rewards) if hasattr(rewards, '__iter__') else [rewards]
+                dones_list = list(dones) if hasattr(dones, '__iter__') else [dones]
+                infos_list = list(infos)
+                
+                # Debug: log initial no_change status before retry loop
+                initial_no_change_count = sum(
+                    1 for info in infos_list 
+                    if isinstance(info, dict) and info.get('no_change_detected', False)
+                )
+                logger.warning(
+                    f"[NO_CHANGE_RETRY] Initial check: {initial_no_change_count}/{batch_size} envs have no_change_detected=True, "
+                    f"loop range=range(1, {max_no_change_retry_attempts})"
+                )
+                
+                for no_change_attempt in range(1, max_no_change_retry_attempts):
+                    # Check which envs have no_change
+                    no_change_flags = np.array([
+                        info.get('no_change_detected', False) if isinstance(info, dict) else False
+                        for info in infos_list
+                    ], dtype=bool)
+                    
+                    num_no_change = np.sum(no_change_flags)
+                    if num_no_change == 0:
+                        break  # All envs had change, no more retries needed
+                    
+                    logger.warning(
+                        f"[NO_CHANGE_RETRY] Retry {no_change_attempt}/{max_no_change_retry_attempts - 1}: "
+                        f"{num_no_change}/{batch_size} envs had no frame change, retrying those envs only..."
+                    )
+                    
+                    # Add feedback to observations for no_change envs only
+                    # Deep copy and ensure text values are proper Python strings
+                    retry_obs = {}
+                    for k, v in next_obs_list.items():
+                        if isinstance(v, (list, np.ndarray)):
+                            if k == 'text':
+                                # Ensure text elements are Python strings
+                                retry_obs[k] = [str(item) for item in v]
+                            else:
+                                retry_obs[k] = list(v)
+                        else:
+                            retry_obs[k] = v
+                    
+                    for i in range(batch_size):
+                        if no_change_flags[i]:
+                            action_text = text_actions[i]
+                            answer_match = re.search(r'<answer>(.*?)</answer>', action_text, re.DOTALL)
+                            if answer_match:
+                                coord_str = answer_match.group(1).strip()
+                            else:
+                                coord_str = action_text[:50]
+                            
+                            feedback = (
+                                f"\n# WARNING: PREVIOUS ACTION HAD NO EFFECT\n"
+                                f"Your previous action {coord_str} did not change the game state. "
+                                f"The grid remained unchanged. Please choose a DIFFERENT interactive component.\n\n"
+                            )
+                            retry_obs['text'][i] = feedback + retry_obs['text'][i]
+                            
+                            # Debug: log the feedback being added (first 200 chars of modified prompt)
+                            if i == 0:  # Only log for first env to avoid spam
+                                logger.warning(
+                                    f"[NO_CHANGE_RETRY] Feedback added to env {i}, "
+                                    f"prompt starts with: {retry_obs['text'][i][:200]}..."
+                                )
+                    
+                    # Re-preprocess with modified observations
+                    current_obs = retry_obs
+                    current_batch = self.preprocess_batch(gen_batch=gen_batch, obs=current_obs)
+                    
+                    batch_keys_to_pop = ["input_ids", "attention_mask", "position_ids"]
+                    non_tensor_batch_keys_to_pop = ["raw_prompt_ids"]
+                    if "multi_modal_data" in current_batch.non_tensor_batch:
+                        non_tensor_batch_keys_to_pop.append("multi_modal_data")
+                    if "raw_prompt" in current_batch.non_tensor_batch:
+                        non_tensor_batch_keys_to_pop.append("raw_prompt")
+                    if "tools_kwargs" in current_batch.non_tensor_batch:
+                        non_tensor_batch_keys_to_pop.append("tools_kwargs")
+                    
+                    batch_input_new = current_batch.pop(
+                        batch_keys=batch_keys_to_pop,
+                        non_tensor_batch_keys=non_tensor_batch_keys_to_pop,
+                    )
+                    batch_input_new.meta_info = gen_batch.meta_info
+                    
+                    current_batch_input_padded, current_pad_size = pad_dataproto_to_divisor(
+                        batch_input_new, actor_rollout_wg.world_size
+                    )
+                    
+                    # Re-generate for all (model works on batch)
+                    batch_output_padded = actor_rollout_wg.generate_sequences(current_batch_input_padded)
+                    batch_output = unpad_dataproto(batch_output_padded, pad_size=current_pad_size)
+                    
+                    # Decode new text actions
+                    new_responses = batch_output.batch['responses']
+                    new_text_actions = self.tokenizer.batch_decode(new_responses, skip_special_tokens=True)
+                    
+                    # Debug: log new action for first no_change env
+                    for debug_i in range(batch_size):
+                        if no_change_flags[debug_i]:
+                            old_action = text_actions[debug_i]
+                            new_action = new_text_actions[debug_i]
+                            # Extract answer parts for comparison
+                            old_match = re.search(r'<answer>(.*?)</answer>', old_action, re.DOTALL)
+                            new_match = re.search(r'<answer>(.*?)</answer>', new_action, re.DOTALL)
+                            old_coord = old_match.group(1).strip() if old_match else "N/A"
+                            new_coord = new_match.group(1).strip() if new_match else "N/A"
+                            logger.warning(
+                                f"[NO_CHANGE_RETRY] Env {debug_i}: old_action={old_coord}, new_action={new_coord}, "
+                                f"same={old_coord == new_coord}"
+                            )
+                            break  # Only log first one
+                    
+                    # Step ONLY the no_change envs using per-env stepping
+                    for i in range(batch_size):
+                        if no_change_flags[i]:
+                            # Use step_single_env_with_memory for this env only
+                            # Note: This returns RAW observation, not formatted
+                            raw_obs_i, reward_i, done_i, info_i = envs.step_single_env_with_memory(
+                                env_id=i,
+                                text_action=new_text_actions[i],
+                                record_to_synchronizer=True
+                            )
+                            
+                            # Format the single observation to match batch format
+                            # The batch format is {'text': [...], 'image': [...], 'anchor': [...]}
+                            # We need to get the formatted observation for this single env
+                            formatted_obs_i = envs._format_observations([raw_obs_i], [info_i])
+                            
+                            # Update results for this env with formatted observation
+                            for k in next_obs_list:
+                                if isinstance(next_obs_list[k], list):
+                                    # Extract the single formatted value (index 0 since we passed single-item list)
+                                    val = formatted_obs_i[k][0] if k in formatted_obs_i else None
+                                    if k == 'text':
+                                        next_obs_list[k][i] = str(val) if val is not None else val
+                                    else:
+                                        next_obs_list[k][i] = val
+                            
+                            rewards_list[i] = reward_i
+                            dones_list[i] = done_i
+                            
+                            # step_single_env_with_memory returns raw info without these fields
+                            # Add them to maintain consistency with batch step() output
+                            info_i['executed_action'] = new_text_actions[i]
+                            info_i['is_action_valid'] = True  # Retry actions are valid format
+                            info_i['projection_error'] = None
+                            info_i['used_fallback_action'] = False
+                            
+                            infos_list[i] = info_i
+                            # Update text_actions for next potential retry iteration
+                            text_actions[i] = new_text_actions[i]
+                
+                # Convert back to original format, ensuring text values are Python strings
+                next_obs = {}
+                for k, v in next_obs_list.items():
+                    if k == 'text' and isinstance(v, list):
+                        # Ensure all text values are Python strings
+                        next_obs[k] = [str(item) if item is not None else item for item in v]
+                    else:
+                        next_obs[k] = v
+                rewards = np.array(rewards_list) if isinstance(rewards, np.ndarray) else rewards_list
+                dones = np.array(dones_list) if isinstance(dones, np.ndarray) else dones_list
+                infos = infos_list
             
             # Extract per-environment fallback info
             # 'used_fallback_action' in info indicates if projection failed and fallback was used
@@ -969,6 +1182,8 @@ class TrajectoryCollector:
                 uid_batch=uid_batch,
                 traj_uid=traj_uid,
                 envs=envs,
+                gen_batch=gen_batch,
+                obs=obs,
                 previous_text_action=previous_text_action,
                 max_attempts=max_retry_attempts,
             )
