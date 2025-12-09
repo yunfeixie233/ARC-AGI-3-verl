@@ -82,6 +82,7 @@ python3 -m verl.trainer.main_ppo \
     +env.memory_store_mode='component' \
     +env.history_format='v1' \
     ++env.history_length=5 \
+    ++env.history_type='valid' \
     +env.enable_persistence=true \
     +env.enable_no_passing_penalty=true \
     +env.enable_no_change_penalty=false \
