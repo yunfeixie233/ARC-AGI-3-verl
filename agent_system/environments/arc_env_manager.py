@@ -209,6 +209,15 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             info['projection_error'] = error_messages[i] if error_messages[i] else None
             info['used_fallback_action'] = not valids[i]  # True if projection failed and fallback was used
         
+        # Clear history for environments that passed a level (score increased)
+        # Previous history is no longer relevant after passing a level
+        for i in range(len(info_list)):
+            score_before = scores_before[i]
+            score_after = info_list[i]['score']
+            if score_after > score_before:
+                self.memory.clear_single_env(i)
+                logger.info(f"Env {i} passed level (score {score_before} -> {score_after}), cleared history")
+        
         next_observations = self._format_observations(next_obs_list, info_list)
         
         self.current_obs = next_obs_list
@@ -826,6 +835,13 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
                 training_step=self.current_training_step,
                 step_idx=step_idx
             )
+        
+        # Clear history when score increases (passed a level)
+        # Only do this when NOT in replay mode (replay_action_id is None)
+        # During sync replay, the sync process handles memory separately
+        if replay_action_id is None and info['score'] > score_before:
+            self.memory.clear_single_env(env_id)
+            logger.info(f"Env {env_id} passed level (score {score_before} -> {info['score']}), cleared history")
         
         if self.memory_store_mode == 'response':
             self.pre_obs[env_id] = self._build_text_only_obs([obs], [info])[0]
