@@ -24,10 +24,11 @@ from transformers import PreTrainedTokenizer
 import uuid
 import logging
 import random
+from collections import Counter
 from verl.models.transformers.qwen2_vl import get_rope_index
 from agent_system.multi_turn_rollout.utils import process_image, to_list_of_dict, torch_to_numpy, filter_group_data
 from agent_system.environments import EnvironmentManagerBase
-from typing import List, Dict
+from typing import List, Dict, Tuple
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 
 logger = logging.getLogger(__name__)
@@ -450,6 +451,107 @@ class TrajectoryCollector:
             return value.cpu().numpy().tolist()
         else:
             return value
+
+    def _grid_to_hashable(self, grid) -> Tuple:
+        """
+        Convert a grid (2D array) to a hashable format (tuple of tuples).
+        
+        Args:
+            grid: 2D array (numpy array or list of lists)
+            
+        Returns:
+            Tuple of tuples representing the grid
+        """
+        if isinstance(grid, np.ndarray):
+            grid_list = grid.tolist()
+        else:
+            grid_list = grid
+        
+        # Handle 3D array case (take first frame)
+        if grid_list and isinstance(grid_list[0], list) and grid_list[0] and isinstance(grid_list[0][0], list):
+            grid_list = grid_list[0]
+        
+        return tuple(tuple(row) for row in grid_list)
+
+    def _compute_state_diversity(self, envs: EnvironmentManagerBase) -> Tuple[int, Dict[str, int]]:
+        """
+        Compute state diversity across all environments at the current step.
+        
+        Compares the final game state (grid) across all n environments and counts
+        the occurrences of k different unique states.
+        
+        Args:
+            envs: Environment manager containing current observations
+            
+        Returns:
+            Tuple of (k, frequency_dict) where:
+                - k: Number of unique states
+                - frequency_dict: Dict mapping state_label (e.g., "State_0") to count
+        """
+        # Extract grids from current observations
+        grids = []
+        for obs in envs.current_obs:
+            if isinstance(obs, dict) and 'grid' in obs:
+                grid = obs['grid']
+            else:
+                grid = obs
+            grids.append(grid)
+        
+        # Convert grids to hashable format and count occurrences
+        hashable_grids = [self._grid_to_hashable(g) for g in grids]
+        state_counts = Counter(hashable_grids)
+        
+        # Number of unique states
+        k = len(state_counts)
+        
+        # Create frequency dict with state indices as keys
+        # Sort by count (descending) for consistent ordering
+        sorted_states = sorted(state_counts.items(), key=lambda x: -x[1])
+        frequency_dict = {f"State_{i}": count for i, (_, count) in enumerate(sorted_states)}
+        
+        return k, frequency_dict
+
+    def _log_state_diversity_to_wandb(
+        self,
+        k: int,
+        frequency_dict: Dict[str, int],
+        global_step: int
+    ):
+        """
+        Log state diversity metrics to wandb.
+        
+        Creates a bar chart showing the frequency distribution of unique states
+        and logs k (number of unique states) as a scalar metric.
+        
+        Args:
+            k: Number of unique states
+            frequency_dict: Dict mapping state_label to count
+            global_step: Current training step
+        """
+        import wandb
+        
+        # Check if wandb is initialized
+        if not hasattr(wandb, 'run') or wandb.run is None:
+            logger.warning(f"wandb not initialized, skipping state diversity logging at step {global_step}")
+            return
+        
+        # Create bar chart data
+        data = [[label, count] for label, count in frequency_dict.items()]
+        table = wandb.Table(data=data, columns=["state", "count"])
+        
+        # Create bar plot
+        bar_plot = wandb.plot.bar(
+            table=table,
+            label="state",
+            value="count",
+            title=f"State Diversity at Training Step {global_step} (k={k} unique states)"
+        )
+        
+        # Log metrics
+        wandb.log({
+            f"state_diversity_step_{global_step:04d}": bar_plot,
+            "rollout_stats/num_unique_states": k
+        }, step=global_step)
 
     def _prepare_nested_trajectories(self, total_batch_list, total_infos, 
                                  episode_rewards, episode_lengths, success, 
@@ -934,6 +1036,11 @@ class TrajectoryCollector:
             # Break if all environments are done
             if is_done.all():
                 break
+        
+        # Compute and log state diversity across all environments
+        # This measures how many unique final game states exist across n environments
+        k, frequency_dict = self._compute_state_diversity(envs)
+        self._log_state_diversity_to_wandb(k, frequency_dict, global_step)
         
         success: Dict[str, np.ndarray] = envs.success_evaluator(
                     total_infos=total_infos,

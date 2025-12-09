@@ -11,7 +11,7 @@ ENGINE=${1:-vllm}
 SCRIPT_NAME=$(basename "$0" .sh)
 export VLLM_ATTENTION_BACKEND=XFORMERS
 
-num_cpus_per_env_worker=0.1 # The CPU resource allocated for each environment worker. If you want to use less CPU resources, you can decrease this value.
+num_cpus_per_env_worker=0.01 # The CPU resource allocated for each environment worker. If you want to use less CPU resources, you can decrease this value.
 
 # 32 parallel environments, 10 steps per rollout
 # With group_size=1: 32 tasks x 1 repetition = 32 parallel environments
@@ -44,7 +44,7 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.model.use_shm=True \
     actor_rollout_ref.actor.optim.lr=1e-6 \
     actor_rollout_ref.model.use_remove_padding=True \
-    actor_rollout_ref.actor.ppo_mini_batch_size=2048 \
+    actor_rollout_ref.actor.ppo_mini_batch_size=512 \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.actor.use_kl_loss=False \
     actor_rollout_ref.actor.freeze_vision_tower=True \
