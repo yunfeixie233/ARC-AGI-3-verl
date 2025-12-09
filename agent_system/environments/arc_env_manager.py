@@ -215,8 +215,12 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             score_before = scores_before[i]
             score_after = info_list[i]['score']
             if score_after > score_before:
+                memory_len_before = len(self.memory[i])
                 self.memory.clear_single_env(i)
-                logger.info(f"Env {i} passed level (score {score_before} -> {score_after}), cleared history")
+                logger.warning(
+                    f"[MEMORY_CLEAR] Env {i} passed level: score {score_before} -> {score_after}, "
+                    f"cleared {memory_len_before} history entries, state={info_list[i]['state']}"
+                )
         
         next_observations = self._format_observations(next_obs_list, info_list)
         
@@ -840,8 +844,12 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         # Only do this when NOT in replay mode (replay_action_id is None)
         # During sync replay, the sync process handles memory separately
         if replay_action_id is None and info['score'] > score_before:
+            memory_len_before = len(self.memory[env_id])
             self.memory.clear_single_env(env_id)
-            logger.info(f"Env {env_id} passed level (score {score_before} -> {info['score']}), cleared history")
+            logger.warning(
+                f"[MEMORY_CLEAR] Env {env_id} passed level (single_env): score {score_before} -> {info['score']}, "
+                f"cleared {memory_len_before} history entries, state={info['state']}"
+            )
         
         if self.memory_store_mode == 'response':
             self.pre_obs[env_id] = self._build_text_only_obs([obs], [info])[0]
