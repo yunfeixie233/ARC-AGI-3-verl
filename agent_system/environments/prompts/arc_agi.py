@@ -77,6 +77,81 @@ Example response:
 <answer>(4, 32)</answer>
 """
 
+ARC_AGI_BASIC_TEMPLATE_BOARD = """
+# CONTEXT
+You are an agent playing a dynamic game. Your objective is to WIN and avoid GAME_OVER while minimizing actions.
+
+One action produces one Frame. One Frame is made of one or more sequential Grids. Each Grid is a matrix, each cell represents a visual component of the game.
+
+# CURRENT GRID:
+{grid_text}
+
+Note: The grid is represented as list[list[int]]. To access cell at position (x, y), use grid[y][x] where y is the row index (0 = top) and x is the column index (0 = left).
+
+# GAME STATE
+Current score: {score}
+
+# INTERACTIVE COMPONENTS
+{component_context}
+
+# TURN
+Based on the current grid, interactive components, choose one interactive component to interact with to advance toward your game objective.
+
+# ACTION FORMAT
+You must output ONLY the coordinates where you want to click, in the format (x, y) where:
+- x is the column index (horizontal position, 0 = leftmost)
+- y is the row index (vertical position, 0 = topmost)
+- Coordinates outside the grid range are invalid and will cause errors
+Do not include any other text, just the coordinates.
+
+Example response:
+<think>
+[Your detailed analysis of the current board state, review of interactive components and their positions, review of game state, and choose one interactive component to interact with to advance toward your game objective.
+</think>
+<answer>(4, 32)</answer>
+"""
+
+ARC_AGI_BASIC_TEMPLATE_WITH_HISTORY_BOARD = """
+# CONTEXT
+You are an agent playing a dynamic game. Your objective is to WIN and avoid GAME_OVER while minimizing actions.
+
+One action produces one Frame. One Frame is made of one or more sequential Grids. Each Grid is a matrix, each cell represents a visual component of the game.
+
+# HISTORY
+Prior to this step, you have already taken {step_count} step(s). Below are the most recent {history_length} actions you took:
+{action_history}
+
+# CURRENT STEP
+You are now at step {current_step}.
+
+# CURRENT GRID:
+{grid_text}
+
+Note: The grid is represented as list[list[int]]. To access cell at position (x, y), use grid[y][x] where y is the row index (0 = top) and x is the column index (0 = left).
+
+# GAME STATE
+Current score: {score}
+
+# INTERACTIVE COMPONENTS
+{component_context}
+
+# TURN
+Based on your action history, the current grid, and interactive components, choose one interactive component to interact with to advance toward your game objective.
+
+# ACTION FORMAT
+You must output ONLY the coordinates where you want to click, in the format (x, y) where:
+- x is the column index (horizontal position, 0 = leftmost)
+- y is the row index (vertical position, 0 = topmost)
+- Coordinates outside the grid range are invalid and will cause errors
+Do not include any other text, just the coordinates.
+
+Example response:
+<think>
+[Your detailed analysis of your previous actions, the current board state, review of interactive components and their positions, review of game state, and choose one interactive component to interact with to advance toward your game objective.
+</think>
+<answer>(4, 32)</answer>
+"""
+
 ARC_AGI_MATH_TEMPLATE = """
 # CONTEXT
 You are an agent playing a dynamic game. Your objective is to WIN and avoid GAME_OVER while minimizing actions.
@@ -141,7 +216,8 @@ def get_arc_template(template_name: str = "ARC_AGI_BASIC_TEMPLATE", math_version
     Args:
         template_name: Name of the template variable (default: 'ARC_AGI_BASIC_TEMPLATE')
                       Supported values:
-                      - 'ARC_AGI_BASIC_TEMPLATE' or 'basic': Basic template
+                      - 'ARC_AGI_BASIC_TEMPLATE' or 'basic': Basic template with image
+                      - 'ARC_AGI_BASIC_TEMPLATE_BOARD' or 'basic_board': Basic template with text-based grid board
                       - 'ARC_AGI_MATH_V1_TEMPLATE': Math template with v1 analytical approach
                       - 'ARC_AGI_MATH_V2_TEMPLATE': Math template with v2 analytical approach
                       - 'ARC_AGI_MATH_V3_TEMPLATE': Math template with v3 analytical approach
@@ -157,6 +233,11 @@ def get_arc_template(template_name: str = "ARC_AGI_BASIC_TEMPLATE", math_version
         if with_history:
             return ARC_AGI_BASIC_TEMPLATE_WITH_HISTORY
         return ARC_AGI_BASIC_TEMPLATE
+    
+    if template_name == 'ARC_AGI_BASIC_TEMPLATE_BOARD' or template_name == 'basic_board':
+        if with_history:
+            return ARC_AGI_BASIC_TEMPLATE_WITH_HISTORY_BOARD
+        return ARC_AGI_BASIC_TEMPLATE_BOARD
     
     if template_name.startswith('ARC_AGI_MATH'):
         if math_version is None:
@@ -178,4 +259,4 @@ def get_arc_template(template_name: str = "ARC_AGI_BASIC_TEMPLATE", math_version
             component_context="{component_context}"
         )
     
-    raise ValueError(f"Unknown template: {template_name}. Available: ['ARC_AGI_BASIC_TEMPLATE', 'basic', 'ARC_AGI_MATH_V1_TEMPLATE', 'ARC_AGI_MATH_V2_TEMPLATE', 'ARC_AGI_MATH_V3_TEMPLATE', 'ARC_AGI_MATH_V4_TEMPLATE']")
+    raise ValueError(f"Unknown template: {template_name}. Available: ['ARC_AGI_BASIC_TEMPLATE', 'basic', 'ARC_AGI_BASIC_TEMPLATE_BOARD', 'basic_board', 'ARC_AGI_MATH_V1_TEMPLATE', 'ARC_AGI_MATH_V2_TEMPLATE', 'ARC_AGI_MATH_V3_TEMPLATE', 'ARC_AGI_MATH_V4_TEMPLATE']")

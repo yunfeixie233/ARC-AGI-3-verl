@@ -335,14 +335,24 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
             else:
                 template_name = 'ARC_AGI_BASIC_TEMPLATE'
             
+            # Check if this is a BOARD template (uses text-based grid instead of image)
+            is_board_template = 'BOARD' in template_name or template_name == 'basic_board'
+            
             # Build prompt with or without history (following Sokoban pattern)
             if init or self.config.env.history_length <= 0:
                 # No history - initial step or history disabled
                 template = get_arc_template(template_name, with_history=False)
-                prompt = template.format(
-                    component_context=component_context,
-                    score=score
-                )
+                if is_board_template:
+                    prompt = template.format(
+                        component_context=component_context,
+                        score=score,
+                        grid_text=grid_text
+                    )
+                else:
+                    prompt = template.format(
+                        component_context=component_context,
+                        score=score
+                    )
             else:
                 # Include history
                 template = get_arc_template(template_name, with_history=True)
@@ -350,14 +360,25 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
                 current_step = step_count + 1
                 
                 # Format the prompt with history information
-                prompt = template.format(
-                    component_context=component_context,
-                    score=score,
-                    step_count=step_count,
-                    history_length=valid_lens[i],
-                    action_history=memory_contexts[i],
-                    current_step=current_step
-                )
+                if is_board_template:
+                    prompt = template.format(
+                        component_context=component_context,
+                        score=score,
+                        step_count=step_count,
+                        history_length=valid_lens[i],
+                        action_history=memory_contexts[i],
+                        current_step=current_step,
+                        grid_text=grid_text
+                    )
+                else:
+                    prompt = template.format(
+                        component_context=component_context,
+                        score=score,
+                        step_count=step_count,
+                        history_length=valid_lens[i],
+                        action_history=memory_contexts[i],
+                        current_step=current_step
+                    )
             
             text_obs.append(prompt)
         
@@ -402,20 +423,24 @@ class ARCEnvironmentManager(EnvironmentManagerBase):
         return grid_array
     
     def _grid_to_text(self, grid):
-        """Convert grid to text representation."""
+        """Convert grid to raw list[list[int]] text representation with shape info."""
         if isinstance(grid, np.ndarray):
             grid = grid.tolist()
         
         if grid and len(grid) > 0 and isinstance(grid[0][0], list):
             grid = grid[0]
         
-        text_lines = []
-        text_lines.append("Grid representation (each number 0-15 represents a different color):")
-        text_lines.append("")
+        # Get shape
+        num_rows = len(grid)
+        num_cols = len(grid[0]) if num_rows > 0 else 0
         
-        for row in grid:
-            row_text = " ".join(f"{cell:2d}" for cell in row)
-            text_lines.append(row_text)
+        # Build raw list representation
+        text_lines = []
+        text_lines.append(f"Shape: {num_rows} rows x {num_cols} columns")
+        text_lines.append(f"Format: list[list[int]] where grid[row][col] gives the cell value at (row, col)")
+        text_lines.append(f"Cell values 0-15 represent different colors")
+        text_lines.append("")
+        text_lines.append(repr(grid))
         
         return "\n".join(text_lines)
     
