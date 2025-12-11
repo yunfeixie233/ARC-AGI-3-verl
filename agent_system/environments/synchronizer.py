@@ -182,7 +182,20 @@ class EnvironmentSynchronizer:
         ]
         
         if len(underperformers) == 0 or len(high_performers) == 0:
+            logger.warning(
+                f"[SYNC_POLICY] Skipping sync: scores={scores}, "
+                f"max_score={max_score}, high_performers={high_performers}, "
+                f"underperformers={underperformers}, gap={sync_score_gap}, "
+                f"strategy={sync_strategy}"
+            )
             return {}
+        
+        logger.warning(
+            f"[SYNC_POLICY] Preparing sync: scores={scores}, "
+            f"max_score={max_score}, high_performers={high_performers}, "
+            f"underperformers={underperformers}, gap={sync_score_gap}, "
+            f"strategy={sync_strategy}"
+        )
         
         sync_mapping = {}
         if sync_strategy == 'random':
@@ -200,6 +213,7 @@ class EnvironmentSynchronizer:
         else:
             raise ValueError(f"Unknown sync_strategy: {sync_strategy}")
         
+        logger.warning(f"[SYNC_POLICY] Sync mapping selected: {sync_mapping}")
         return sync_mapping
     
     def execute_sync(
@@ -220,6 +234,10 @@ class EnvironmentSynchronizer:
         start_time = time.time()
         
         logger.info(f"Starting synchronization of {len(sync_mapping)} environments")
+        logger.warning(
+            f"[SYNC_EXECUTE] Begin sync at training_step={training_step}, "
+            f"mapping={sync_mapping}, score_snapshot={self._current_scores}"
+        )
         
         for i, (target_id, source_id) in enumerate(sync_mapping.items()):
             env_start_time = time.time()
@@ -227,6 +245,14 @@ class EnvironmentSynchronizer:
                 f"[{i+1}/{len(sync_mapping)}] Syncing env {target_id} "
                 f"(score {self._current_scores[target_id]}) to env {source_id} "
                 f"(score {self._current_scores[source_id]})"
+            )
+            logger.warning(
+                f"[SYNC_EXECUTE] [{i+1}/{len(sync_mapping)}] "
+                f"target_env={target_id}, source_env={source_id}, "
+                f"target_score={self._current_scores[target_id]}, "
+                f"source_score={self._current_scores[source_id]}, "
+                f"actions_source={len(self._action_sequences[source_id])}, "
+                f"actions_target={len(self._action_sequences[target_id])}"
             )
             
             self._synchronize_single_env(
@@ -245,6 +271,10 @@ class EnvironmentSynchronizer:
         
         total_time = time.time() - start_time
         logger.info(f"Synchronization complete: {len(sync_mapping)} environments in {total_time:.1f}s")
+        logger.warning(
+            f"[SYNC_EXECUTE] Completed sync batch size={len(sync_mapping)}, "
+            f"duration={total_time:.2f}s, score_snapshot={self._current_scores}"
+        )
         
         # After all syncs complete, verify all synced environments have identical sequences
         if len(sync_mapping) > 1:
@@ -300,6 +330,12 @@ class EnvironmentSynchronizer:
             f"Source env {source_env_id} state before sync: "
             f"actions={len(source_sequence)}, score={expected_score}, state={expected_state}, "
             f"memory_length={source_memory_length}"
+        )
+        logger.warning(
+            f"[SYNC_SINGLE] target_env={target_env_id}, source_env={source_env_id}, "
+            f"expected_score={expected_score}, expected_state={expected_state}, "
+            f"source_actions={len(source_sequence)}, source_memory_length={source_memory_length}, "
+            f"score_before_target={self._current_scores[target_env_id]}"
         )
         
         # Capture target's score BEFORE sync (for SyncRecord)
@@ -401,6 +437,12 @@ class EnvironmentSynchronizer:
             replay_steps=len(source_sequence)
         )
         self._sync_history.append(sync_record)
+        logger.warning(
+            f"[SYNC_SINGLE] Completed sync target_env={target_env_id} "
+            f"from source_env={source_env_id}, final_score={final_score}, "
+            f"actions_replayed={len(source_sequence)}, "
+            f"target_memory_length={target_memory_length}"
+        )
     
     def _verify_synchronized_environments(self, sync_mapping: Dict[int, int]):
         """

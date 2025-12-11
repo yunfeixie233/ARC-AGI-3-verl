@@ -1027,6 +1027,12 @@ class RayPPOTrainer:
         if len(sync_mapping) == 0:
             return
         
+        logger.warning(
+            f"[SYNC_TRIGGER] training_step={self.global_steps}, "
+            f"sync_mapping={sync_mapping}, "
+            f"current_scores={self.envs.synchronizer._current_scores}"
+        )
+        
         import logging
         logging.info(
             f"Synchronizing {len(sync_mapping)} environments at step {self.global_steps}. "
