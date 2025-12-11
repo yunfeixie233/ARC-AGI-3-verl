@@ -239,7 +239,7 @@ class ARCEnv(BaseDiscreteActionEnv):
         # Numpy comparison is fast and handles all cases
         return np.array_equal(arr1, arr2)
     
-    def _retry_api_call(self, func, max_retries=10, initial_delay=1.0, max_delay=10.0):
+    def _retry_api_call(self, func, max_retries=10, initial_delay=1.0, max_delay=20.0):
         """
         Retry API call with exponential backoff (capped).
         
@@ -253,13 +253,22 @@ class ARCEnv(BaseDiscreteActionEnv):
             Response object from successful call
             
         Raises:
-            RuntimeError: If all retries are exhausted
+            RuntimeError or requests.exceptions.RequestException: If all retries are exhausted
         """
         delay = initial_delay
         last_exception = None
         
         for attempt in range(max_retries):
-            response = func()
+            response = None
+            
+            try:
+                response = func()
+            except requests.exceptions.RequestException as e:
+                last_exception = e
+                if attempt < max_retries - 1:
+                    time.sleep(min(delay, max_delay))
+                    delay *= 2
+                continue
             
             if response.status_code == 200:
                 return response
@@ -270,7 +279,6 @@ class ARCEnv(BaseDiscreteActionEnv):
             )
             
             if attempt < max_retries - 1:
-                # Cap delay to max_delay to prevent excessive accumulation
                 time.sleep(min(delay, max_delay))
                 delay *= 2
         
