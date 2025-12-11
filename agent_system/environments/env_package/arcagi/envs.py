@@ -2,6 +2,7 @@ import os
 import re
 import json
 import base64
+import logging
 import requests
 import numpy as np
 from PIL import Image, ImageDraw
@@ -14,6 +15,8 @@ from agent_system.environments.env_package.sokoban.sokoban.base import BaseDiscr
 from dataclasses import dataclass, field
 
 import dotenv
+
+logger = logging.getLogger(__name__)
 
 dotenv.load_dotenv()
 
