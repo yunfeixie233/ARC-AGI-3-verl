@@ -91,7 +91,7 @@ python3 -m verl.trainer.main_ppo \
     +env.sync_score_gap=1 \
     +env.sync_strategy='random' \
     +env.sync_frequency=1 \
-    env.game_id='vc33-6ae7bf49eea5' \
+    env.game_id='ft09-b8377d4b7815' \
     env.resources_per_worker.num_cpus=$num_cpus_per_env_worker \
     trainer.critic_warmup=0 \
     trainer.logger=['console','wandb'] \

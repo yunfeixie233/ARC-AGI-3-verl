@@ -13,11 +13,11 @@ export VLLM_ATTENTION_BACKEND=XFORMERS
 
 num_cpus_per_env_worker=0.1 # The CPU resource allocated for each environment worker. If you want to use less CPU resources, you can decrease this value.
 
-# 8 parallel environments, 5 steps per rollout
-# With group_size=1: 8 tasks x 1 repetition = 8 parallel environments
-# Total samples = 8 x 1 x 5 = 40
-train_data_size=8
-val_data_size=8
+# 32 parallel environments, 10 steps per rollout
+# With group_size=1: 32 tasks x 1 repetition = 32 parallel environments
+# Total samples = 32 x 1 x 10 = 320
+train_data_size=128
+val_data_size=128
 group_size=1  # No grouping (standard PPO)
 mode="mean_norm" # "mean_norm" or "mean_std_norm"
 
