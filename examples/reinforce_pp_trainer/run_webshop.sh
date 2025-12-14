@@ -1,7 +1,17 @@
+export LD_LIBRARY_PATH=/ephemeral/games-workspace/conda/envs/verl-agent-webshop/lib/python3.10/site-packages/nvidia/nvjitlink/lib:$LD_LIBRARY_PATH
 set -x
+if [ ! -f .env ]; then
+    echo "Error: .env file not found!"
+    exit 1
+fi
+
+set -a
+source .env
+set +a
 ENGINE=${1:-vllm}
 ulimit -u 65536
 export VLLM_ATTENTION_BACKEND=XFORMERS
+ray stop --force
 
 # Note: REINFORCE++ does NOT use group-wise comparison.
 # Each trajectory's advantage is computed independently using discounted returns,

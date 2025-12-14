@@ -408,10 +408,12 @@ class TrajectoryCollector:
             # Metric 2: Count by final absolute score (max level achieved)
             # Use final_score_this_traj from success dict (populated by env manager)
             # This shows what level the environment reached
-            final_absolute_score = int(success['final_score_this_traj'][traj_idx])
-            if final_absolute_score not in max_level_counts:
-                max_level_counts[final_absolute_score] = 0
-            max_level_counts[final_absolute_score] += 1
+            # Some envs (e.g. webshop) may populate this, others may not
+            if 'final_score_this_traj' in success:
+                final_absolute_score = int(success['final_score_this_traj'][traj_idx])
+                if final_absolute_score not in max_level_counts:
+                    max_level_counts[final_absolute_score] = 0
+                max_level_counts[final_absolute_score] += 1
             
             # Track first step where reward = 1 (for backward compatibility)
             if episode_rewards[traj_idx] == 1:
@@ -681,6 +683,7 @@ class TrajectoryCollector:
             episode_lengths: np.ndarray,
             success: Dict[str, np.ndarray],
             traj_uid: np.ndarray,
+            tool_callings: np.ndarray,
             ) -> DataProto:
         """
         Collect and organize trajectory data, handling batch size adjustments to meet parallel training requirements.
@@ -691,6 +694,7 @@ class TrajectoryCollector:
             episode_lengths (np.ndarray): Total steps for each environment
             success (Dict[str, np.ndarray]): Success samples for each environment
             traj_uid (np.ndarray): Trajectory unique identifiers
+            tool_callings (np.ndarray): Number of tool callings for each environment
         Returns:
             DataProto: Collected and organized trajectory data, or None if empty
         """
@@ -720,6 +724,8 @@ class TrajectoryCollector:
                     data['episode_rewards'] = episode_rewards[bs]
                     # episode_lengths
                     data['episode_lengths'] = episode_lengths[bs]
+                    # tool_callings
+                    data['tool_callings'] = tool_callings[bs]
                     # success_rate
                     for key, value in success_rate.items():
                         data[key] = value
@@ -1099,6 +1105,7 @@ class TrajectoryCollector:
             actor_rollout_wg,
             envs: EnvironmentManagerBase,
             global_step: int = 0,
+            is_train: bool = True,
             ) -> tuple:
         """
         Collects trajectories through parallel agent-environment interaction.
@@ -1115,6 +1122,7 @@ class TrajectoryCollector:
             actor_rollout_wg (WorkerGroup): Worker group containing the actor model for policy decisions
             envs (EnvironmentManagerBase): Environment manager containing parallel environment instances
             global_step (int): Current global training step for trajectory logging
+            is_train (bool): Whether in training mode (uses max_steps) or validation mode (uses val_max_steps)
         
         Returns:
             tuple: (total_batch_list, episode_rewards, episode_lengths, success, traj_uid)
@@ -1142,14 +1150,21 @@ class TrajectoryCollector:
         total_infos = [[] for _ in range(batch_size)]
         episode_lengths = np.zeros(batch_size, dtype=np.float32)
         episode_rewards = np.zeros(batch_size, dtype=np.float32)
+        tool_callings = np.zeros(batch_size, dtype=np.float32)
         previous_text_action = None
         if hasattr(self.config.algorithm, 'max_rollout_retry_attempts'):
             max_retry_attempts = self.config.algorithm.max_rollout_retry_attempts
         else:
             max_retry_attempts = 1
         
+        # Determine max steps based on training or validation mode
+        if is_train:
+            max_steps = self.config.env.max_steps
+        else:
+            max_steps = self.config.env.val_max_steps
+        
         # Trajectory collection loop
-        for _step in range(self.config.env.max_steps):
+        for _step in range(max_steps):
             active_masks = np.logical_not(is_done)
 
             batch = self.preprocess_batch(gen_batch=gen_batch, obs=obs)
@@ -1213,6 +1228,9 @@ class TrajectoryCollector:
             else:
                 batch.non_tensor_batch['is_action_valid'] = np.ones(batch_size, dtype=bool)
 
+            if 'tool_calling' in infos[0]:
+                tool_callings[active_masks] += np.array([info['tool_calling'] for info in infos], dtype=np.float32)[active_masks]
+
             # Handle fallback steps: Keep them ACTIVE for training so the model learns from format errors
             # The invalid_action_penalty in ray_trainer.py will apply a penalty based on is_action_valid
             # This teaches the model that invalid format = negative reward
@@ -1254,8 +1272,10 @@ class TrajectoryCollector:
         
         # Compute and log state diversity across all environments
         # This measures how many unique final game states exist across n environments
-        k, frequency_dict = self._compute_state_diversity(envs)
-        self._log_state_diversity_to_wandb(k, frequency_dict, global_step)
+        # Only available for ARC-AGI environments that have current_obs attribute
+        if hasattr(envs, 'current_obs'):
+            k, frequency_dict = self._compute_state_diversity(envs)
+            self._log_state_diversity_to_wandb(k, frequency_dict, global_step)
         
         success: Dict[str, np.ndarray] = envs.success_evaluator(
                     total_infos=total_infos,
@@ -1306,7 +1326,7 @@ class TrajectoryCollector:
             traj_uid=traj_uid,
             global_step=global_step
         )
-        return total_batch_list, episode_rewards, episode_lengths, success, traj_uid
+        return total_batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings
     
     def dynamic_multi_turn_loop(
             self,
@@ -1345,6 +1365,7 @@ class TrajectoryCollector:
         total_episode_lengths = []
         total_success = []
         total_traj_uid = []
+        total_tool_callings = []
         try_count: int = 0
         max_try_count = self.config.algorithm.filter_groups.max_num_gen_batches
         target_size = self.config.data.train_batch_size * self.config.env.rollout.n
@@ -1360,11 +1381,12 @@ class TrajectoryCollector:
             # - Each batch will be logged separately to wandb
             # - If loop runs multiple times, there will be multiple logs per training step
             # - No consolidated logging at the end
-            batch_list, episode_rewards, episode_lengths, success, traj_uid = self.vanilla_multi_turn_loop(
+            batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings = self.vanilla_multi_turn_loop(
                 gen_batch=gen_batch,
                 actor_rollout_wg=actor_rollout_wg,
                 envs=envs,
                 global_step=global_step,
+                is_train=True,  # dynamic_multi_turn_loop is only called during training
             )
             
             # Check if rollout returned empty (failed after all retries)
@@ -1375,14 +1397,16 @@ class TrajectoryCollector:
             logger.info(f"vanilla_multi_turn_loop succeeded on try_count={try_count}")
             
             # TEMPORARILY DISABLED: filter_group_data for debugging/testing
-            # batch_list, episode_rewards, episode_lengths, success, traj_uid = filter_group_data(batch_list=batch_list, 
-            #                                                                                     episode_rewards=episode_rewards, 
-            #                                                                                     episode_lengths=episode_lengths, 
-            #                                                                                     success=success, 
-            #                                                                                     traj_uid=traj_uid, 
-            #                                                                                     config=self.config,
-            #                                                                                     last_try=(try_count == max_try_count),
-            #                                                                                     )
+            # batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings = filter_group_data(
+            #     batch_list=batch_list, 
+            #     episode_rewards=episode_rewards, 
+            #     episode_lengths=episode_lengths, 
+            #     success=success, 
+            #     traj_uid=traj_uid, 
+            #     tool_callings=tool_callings,
+            #     config=self.config,
+            #     last_try=(try_count == max_try_count),
+            # )
             # Note: Without filtering, all generated trajectories will be kept (no reward variance filtering)
             
             # Keep nested structure: batch_list remains List[List[Dict]]
@@ -1392,13 +1416,15 @@ class TrajectoryCollector:
             total_episode_lengths.append(episode_lengths)
             total_success.append(success)
             total_traj_uid.append(traj_uid)
+            total_tool_callings.append(tool_callings)
         
         if len(total_batch_list) == 0:
             logger.warning("No successful rollouts in dynamic sampling, returning empty DataProto")
-            return [], np.array([]), np.array([]), {}, np.array([])
+            return [], np.array([]), np.array([]), {}, np.array([]), np.array([])
         
         total_episode_rewards = np.concatenate(total_episode_rewards, axis=0)
         total_episode_lengths = np.concatenate(total_episode_lengths, axis=0)
+        total_tool_callings = np.concatenate(total_tool_callings, axis=0)
         
         # Aggregate success metrics - handle both per-trajectory arrays and scalar metrics
         total_success_dict = {}
@@ -1426,7 +1452,7 @@ class TrajectoryCollector:
         # Each call to vanilla_multi_turn_loop logs its own data (log_to_wandb=True)
         # This means multiple logs per training step if loop runs multiple iterations
 
-        return total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid
+        return total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, total_tool_callings
 
     def multi_turn_loop(
             self,
@@ -1465,7 +1491,7 @@ class TrajectoryCollector:
         # Initial observations from the environment
         if self.config.algorithm.filter_groups.enable and is_train:
             # Dynamic Sampling (for DAPO and Dynamic GiGPO)
-            total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid = \
+            total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, total_tool_callings = \
                 self.dynamic_multi_turn_loop(
                 gen_batch=gen_batch,
                 actor_rollout_wg=actor_rollout_wg,
@@ -1474,12 +1500,13 @@ class TrajectoryCollector:
             )
         else:
             # Vanilla Sampling (retry logic is inside vanilla_multi_turn_loop)
-            total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid = \
+            total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, total_tool_callings = \
                 self.vanilla_multi_turn_loop(
                 gen_batch=gen_batch,
                 actor_rollout_wg=actor_rollout_wg,
                 envs=envs,
                 global_step=global_step,
+                is_train=is_train,
             )
         if len(total_batch_list) == 0:
             logger.warning("No successful rollouts collected, returning None")
@@ -1488,6 +1515,7 @@ class TrajectoryCollector:
         assert len(total_batch_list) == len(total_episode_rewards)
         assert len(total_batch_list) == len(total_episode_lengths)
         assert len(total_batch_list) == len(total_traj_uid)
+        assert len(total_batch_list) == len(total_tool_callings)
         
 
         # Create trajectory data
@@ -1497,5 +1525,6 @@ class TrajectoryCollector:
             episode_lengths=total_episode_lengths,
             success=total_success,
             traj_uid=total_traj_uid,
+            tool_callings=total_tool_callings,
         )
         return gen_batch_output

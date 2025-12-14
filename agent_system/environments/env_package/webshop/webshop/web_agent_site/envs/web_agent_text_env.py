@@ -133,8 +133,11 @@ class WebAgentTextEnv(gym.Env):
                 text_list.append(self.prev_obs[-i])
         state = ' [SEP] '.join(text_list[::-1])
         self.prev_obs.append(ob)
-        if status['done']:
-            self.reset()
+        # NOTE: Auto-reset removed for persistence training support.
+        # When done=True, the environment stays in the completed state.
+        # Reset is handled explicitly by the caller (WebshopWorker/WebshopEnvironmentManager).
+        # if status['done']:
+        #     self.reset()
         return state, status['reward'], status['done'], info
 
     def get_available_actions(self):

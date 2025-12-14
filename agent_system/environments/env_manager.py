@@ -87,6 +87,12 @@ class SearchEnvironmentManager(EnvironmentManagerBase):
         dones = to_numpy(dones)
 
         return next_observations, rewards, dones, infos
+    
+    def get_episode_statistics(self, clear=True):
+        """Get episode statistics from underlying environments (if supported)."""
+        if hasattr(self.envs, 'get_episode_statistics'):
+            return self.envs.get_episode_statistics(clear=clear)
+        return None
 
     def build_text_obs(
         self,
@@ -136,21 +142,42 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
     def __init__(self, envs, projection_f, config):
         self.memory = SimpleMemory()
         super().__init__(envs, projection_f, config)
+        
+        # Persistence support
+        self.persistence_enabled = self.config.env.get('enable_persistence', False)
+        self.first_reset_done = False
+        self.tasks = []
     
     def reset(self, kwargs):
         print("[DEBUG] AlfWorldEnvironmentManager.reset(): Starting")
         print("[DEBUG] AlfWorldEnvironmentManager.reset(): About to call self.envs.reset()")
-        text_obs, image_obs, infos = self.envs.reset()
+        
+        skip_reset = self.persistence_enabled and self.first_reset_done
+        text_obs, image_obs, infos = self.envs.reset(skip_reset=skip_reset)
         print(f"[DEBUG] AlfWorldEnvironmentManager.reset(): self.envs.reset() completed, got {len(text_obs)} observations")
-        self.gamefile = parse_gamefile(infos)
-        # initialize the history buffer
-        self.memory.reset(batch_size = len(text_obs))
-        self.tasks = []
+        
+        if not skip_reset:
+            # First reset: initialize everything
+            self.gamefile = parse_gamefile(infos)
+            self.memory.reset(batch_size=len(text_obs))
+            self.tasks = []
+            self.extract_task(text_obs)
+        else:
+            # Mixed: update tasks for environments that actually reset
+            for i, info in enumerate(infos):
+                if 'did_reset' in info and info['did_reset']:
+                    self.tasks[i] = self._extract_single_task(text_obs[i])
+                    self.memory.clear_single_env(i)
+        
         self.pre_text_obs = text_obs
-        self.extract_task(text_obs)
-
-        full_text_obs = self.build_text_obs(text_obs, self.envs.get_admissible_commands, init=True)
+        
+        if skip_reset:
+            full_text_obs = self._build_text_obs_mixed(text_obs, self.envs.get_admissible_commands, infos)
+        else:
+            full_text_obs = self.build_text_obs(text_obs, self.envs.get_admissible_commands, init=True)
+        
         print("[DEBUG] AlfWorldEnvironmentManager.reset(): Completed successfully")
+        self.first_reset_done = True
         return {'text': full_text_obs, 'image': image_obs, 'anchor': text_obs}, infos
     
     def step(self, text_actions: List[str]):
@@ -160,18 +187,67 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
         self.pre_text_obs = text_obs
 
         full_text_obs = self.build_text_obs(text_obs, self.envs.get_admissible_commands)
-        if infos[0].get("extra.gamefile") is None:
+        if 'extra.gamefile' not in infos[0] or infos[0]['extra.gamefile'] is None:
             infos = set_gamefile(infos, self.gamefile)
 
         # add action_valid to infos
         for i, info in enumerate(infos):
             info['is_action_valid'] = to_numpy(valids[i])
+        
+        # Clear memory for completed environments in persistence mode
+        if self.persistence_enabled:
+            for i, done in enumerate(dones):
+                if done:
+                    self.memory.clear_single_env(i)
 
         next_observations = {'text': full_text_obs, 'image': image_obs, 'anchor': text_obs}
         rewards = to_numpy(rewards)
         dones = to_numpy(dones)
 
         return next_observations, rewards, dones, infos
+    
+    def _extract_single_task(self, single_obs: str) -> str:
+        task_start = single_obs.find('Your task is to: ')
+        if task_start != -1:
+            return single_obs[task_start + len('Your task is to: '):].strip()
+        raise ValueError("Task description not found in text observation.")
+    
+    def _build_text_obs_mixed(self, text_obs: List[str], admissible_actions: List[List[str]], infos: List[dict]) -> List[str]:
+        """
+        Build text observations for mixed reset/skip scenario.
+        did_reset=True: no history
+        did_reset=False: include history
+        """
+        postprocess_text_obs = []
+        memory_contexts = None
+        valid_lens = None
+        if self.config.env.history_length > 0:
+            memory_contexts, valid_lens = self.memory.fetch(
+                self.config.env.history_length,
+                obs_key="text_obs",
+                action_key="action")
+        
+        for i in range(len(text_obs)):
+            reformatted_admissible_actions = "\n ".join(f"'{s}'" for s in admissible_actions[i] if s != 'help')
+            did_reset = 'did_reset' in infos[i] and infos[i]['did_reset']
+            
+            if did_reset or self.config.env.history_length <= 0 or memory_contexts is None:
+                obs = ALFWORLD_TEMPLATE_NO_HIS.format(
+                    current_observation=text_obs[i],
+                    admissible_actions=reformatted_admissible_actions
+                )
+            else:
+                obs = ALFWORLD_TEMPLATE.format(
+                    task_description=self.tasks[i],
+                    step_count=len(self.memory[i]),
+                    history_length=valid_lens[i],
+                    action_history=memory_contexts[i],
+                    current_step=len(self.memory[i]) + 1,
+                    current_observation=text_obs[i],
+                    admissible_actions=reformatted_admissible_actions
+                )
+            postprocess_text_obs.append(obs)
+        return postprocess_text_obs
     
     def extract_task(self, text_obs: List[str]):
         for obs in text_obs:
@@ -392,19 +468,116 @@ class WebshopEnvironmentManager(EnvironmentManagerBase):
     def __init__(self, envs, projection_f, config):
         self.memory = SimpleMemory()
         super().__init__(envs, projection_f, config)
+        
+        # Persistence support
+        self.persistence_enabled = self.config.env.get('enable_persistence', False)
+        self.first_reset_done = False
     
     def reset(self, kwargs) -> Dict[str, Any]:
-        obs, infos = self.envs.reset()
-        self.tasks = self.extract_task(obs)
+        # Determine if we should skip reset (persistence mode after first reset)
+        skip_reset = self.persistence_enabled and self.first_reset_done
+        
+        obs, infos = self.envs.reset(skip_reset=skip_reset)
+        
+        if not skip_reset:
+            # First reset: initialize everything
+            self.tasks = self.extract_task(obs)
+            self.memory.reset(batch_size=len(infos))
+        else:
+            # Persistence mode: some workers may have reset (completed), others skipped
+            # Only update tasks for environments that actually reset
+            # Note: Memory is NOT globally reset here - it persists across training steps
+            # Individual env memory was already cleared in step() when done=True
+            for i, info in enumerate(infos):
+                if info['did_reset']:
+                    # This environment was reset, extract its new task
+                    self.tasks[i] = self._extract_single_task(obs[i])
+                    # Also clear memory for this env (in case step() didn't run before done)
+                    self.memory.clear_single_env(i)
+        
         obs = self.format_obs(obs)
-        # infos = [None] * self.envs.num_envs
-        observations = {'text': self.build_text_obs(obs, infos, init=True), 
-                        'image': None, 
-                        'anchor': obs.copy()
-                        }
+        
+        # Format observations:
+        # - For first reset (init=True): exclude history for all
+        # - For skip_reset: use init based on individual did_reset status
+        if skip_reset:
+            # Mixed mode: each env may or may not have init=True
+            observations = {
+                'text': self._build_text_obs_mixed(obs, infos),
+                'image': None,
+                'anchor': obs.copy()
+            }
+        else:
+            observations = {
+                'text': self.build_text_obs(obs, infos, init=True), 
+                'image': None, 
+                'anchor': obs.copy()
+            }
         self.pre_text_obs = obs
-        self.memory.reset(batch_size = len(infos))
+        
+        # Mark that first reset is complete
+        self.first_reset_done = True
+        
         return observations, infos
+    
+    def _extract_single_task(self, single_obs: str) -> str:
+        """Extract task from a single observation."""
+        parts = single_obs.split(" [SEP] ")
+        assert parts[1] == 'Instruction:'
+        return parts[2]
+    
+    def _build_text_obs_mixed(self, text_obs: List[str], infos: List[dict]) -> List[str]:
+        """Build text observations for mixed reset/skip scenario.
+        
+        For environments that reset (did_reset=True): use init=True (no history)
+        For environments that skipped: use existing history
+        """
+        postprocess_text_obs = []
+        
+        # Prepare memory contexts for non-reset envs
+        memory_contexts = None
+        valid_lens = None
+        if self.config.env.history_length > 0:
+            memory_contexts, valid_lens = self.memory.fetch(
+                self.config.env.history_length,
+                obs_key="text_obs",
+                action_key="action")
+        
+        for i in range(len(text_obs)):
+            available_actions = self.format_avail_actions(infos[i]['available_actions'])
+            reformatted_available_actions = "\n".join(f"'{s}'," for s in available_actions)
+            
+            did_reset = infos[i]['did_reset']
+            
+            if did_reset or self.config.env.history_length <= 0 or memory_contexts is None:
+                # Use template without history (init mode)
+                obs = WEBSHOP_TEMPLATE_NO_HIS.format(
+                    task_description=self.tasks[i],
+                    current_observation=text_obs[i],
+                    available_actions=reformatted_available_actions
+                )
+            else:
+                # Use template with history (continuation mode)
+                obs = WEBSHOP_TEMPLATE.format(
+                    task_description=self.tasks[i],
+                    step_count=len(self.memory[i]),
+                    history_length=valid_lens[i],
+                    action_history=memory_contexts[i],
+                    current_step=len(self.memory[i]) + 1,
+                    current_observation=text_obs[i],
+                    available_actions=reformatted_available_actions
+                )
+                if len(obs) > 13000:
+                    print(f"Warning len(obs)={len(obs)} is too long")
+                    obs = WEBSHOP_TEMPLATE_NO_HIS.format(
+                        task_description=self.tasks[i],
+                        current_observation=text_obs[i],
+                        available_actions=reformatted_available_actions
+                    )
+            
+            postprocess_text_obs.append(obs)
+        
+        return postprocess_text_obs
 
     def step(self, text_actions: List[str]):
         actions, valids = self.projection_f(text_actions)
@@ -423,11 +596,28 @@ class WebshopEnvironmentManager(EnvironmentManagerBase):
         # add action_valid to infos
         for i, info in enumerate(infos):
             info['is_action_valid'] = to_numpy(valids[i])
+        
+        # Clear memory for completed environments (persistence mode)
+        # When done=True, the environment will reset on next training step
+        # Memory is cleared since the goal will change
+        if self.persistence_enabled:
+            for i, done in enumerate(dones):
+                if done:
+                    self.memory.clear_single_env(i)
 
         rewards = to_numpy(rewards)
         dones = to_numpy(dones)
 
         return next_observations, rewards, dones, infos
+    
+    def get_episode_statistics(self, clear=True):
+        """Get episode statistics from underlying environments.
+        
+        For backward compatibility, returns None if method doesn't exist.
+        """
+        if hasattr(self.envs, 'get_episode_statistics'):
+            return self.envs.get_episode_statistics(clear=clear)
+        return None
 
     def extract_task(self, text_obs: List[str]):
         tasks = []
@@ -520,6 +710,8 @@ class WebshopEnvironmentManager(EnvironmentManagerBase):
                 score_value = float(info['task_score'])
                 success['success_rate'].append(won_value)
                 success['webshop_task_score (not success_rate)'].append(score_value)
+                # final_score_this_traj: use won_value (0 or 1) since webshop wrapper reward is binary (10 for win, 0 otherwise)
+                success['final_score_this_traj'].append(won_value)
                 return
 
 class AppWorldEnvironmentManager(EnvironmentManagerBase):
@@ -645,8 +837,15 @@ def make_envs(config):
         env_kwargs = {
             'eval_dataset': 'eval_in_distribution', # 'eval_in_distribution' or 'eval_out_of_distribution'
         }
+        if 'enable_persistence' in config.env:
+            env_kwargs['persistence_enabled'] = config.env.enable_persistence
+        
         _envs = build_alfworld_envs(alf_config_path, config.env.seed, config.data.train_batch_size, group_n, is_train=True, env_kwargs=env_kwargs, resources_per_worker=resources_per_worker)
-        _val_envs = build_alfworld_envs(alf_config_path, config.env.seed + 1000, config.data.val_batch_size, 1, is_train=False, env_kwargs=env_kwargs, resources_per_worker=resources_per_worker)
+        
+        # Validation environments should NOT use persistence
+        val_env_kwargs = env_kwargs.copy()
+        val_env_kwargs['persistence_enabled'] = False
+        _val_envs = build_alfworld_envs(alf_config_path, config.env.seed + 1000, config.data.val_batch_size, 1, is_train=False, env_kwargs=val_env_kwargs, resources_per_worker=resources_per_worker)
         
         projection_f = partial(alfworld_projection)
         envs = AlfWorldEnvironmentManager(_envs, projection_f, config)
@@ -743,8 +942,17 @@ def make_envs(config):
                     'file_path': file_path,
                     'attr_path': attr_path
                     }
+        
+        # Add persistence support for training environments
+        if config.env.get('enable_persistence', False):
+            env_kwargs['persistence_enabled'] = True
+        
         _envs = build_webshop_envs(seed=config.env.seed, env_num=config.data.train_batch_size, group_n=group_n, is_train=True, env_kwargs=env_kwargs, resources_per_worker=resources_per_worker)
-        _val_envs = build_webshop_envs(seed=config.env.seed + 1000, env_num=config.data.val_batch_size, group_n=1, is_train=False, env_kwargs=env_kwargs, resources_per_worker=resources_per_worker)
+        
+        # Validation environments should NOT use persistence (always reset for consistency)
+        val_env_kwargs = env_kwargs.copy()
+        val_env_kwargs['persistence_enabled'] = False
+        _val_envs = build_webshop_envs(seed=config.env.seed + 1000, env_num=config.data.val_batch_size, group_n=1, is_train=False, env_kwargs=val_env_kwargs, resources_per_worker=resources_per_worker)
 
         projection_f = partial(webshop_projection)
         envs = WebshopEnvironmentManager(_envs, projection_f, config)

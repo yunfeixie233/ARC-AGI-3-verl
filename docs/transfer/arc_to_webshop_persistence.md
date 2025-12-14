@@ -151,9 +151,17 @@ if config.env.get('enable_sync', False):
 
 Config parameters:
 - `env.enable_persistence`: Enable persistence mode
+- `env.max_steps`: Steps per training rollout (with persistence, env persists across rollouts)
+- `env.val_max_steps`: Steps for validation rollout (no persistence, must complete in single rollout)
 - `env.enable_sync`: Enable synchronization between environments (requires persistence)
 - `env.sync_frequency`: How often to synchronize
 - `env.sync_score_gap`: Score difference threshold for triggering sync
+
+**Important**: `max_steps` and `val_max_steps` are separate because:
+- Training with persistence: `max_steps=5` means 5 steps per training step, but env persists across steps
+- Validation without persistence: `val_max_steps=15` means 15 steps total per episode (no persistence)
+
+**AlfWorld**: The same persistence and episode-length tracking mechanism has been added to AlfWorld (training only; validation always resets). A per-env step counter persists across training steps and resets only on actual reset.
 
 ---
 
@@ -708,20 +716,21 @@ Reasons:
 
 ## Step 5: Implementation Checklist
 
-### Phase 1: Core Changes (Required)
+### Phase 1: Core Changes (Required) - COMPLETED
 
-- [ ] **CRITICAL:** Remove auto-reset in `WebAgentTextEnv.step()` (line 137)
-- [ ] Add `persistence_enabled` flag to `WebshopWorker.__init__()`
-- [ ] Add `completed` flag to track successful purchases in `WebshopWorker`
-- [ ] Implement `skip_reset` logic in `WebshopWorker.reset()` using `env.observation` property
-- [ ] Add `skip_reset` parameter to `WebshopMultiProcessEnv.reset()`
-- [ ] Add persistence attributes to `WebshopEnvironmentManager`
-- [ ] Implement selective reset logic: reset only `completed=True` environments
-- [ ] Add memory clearing on successful completion (`won=True`, `reward=10`)
-- [ ] Update `make_envs()` to pass `persistence_enabled` config
+- [x] **CRITICAL:** Remove auto-reset in `WebAgentTextEnv.step()` (line 137)
+- [x] Add `persistence_enabled` flag to `WebshopWorker.__init__()`
+- [x] Add `completed` flag to track when done=True in `WebshopWorker`
+- [x] Implement `skip_reset` logic in `WebshopWorker.reset()` using `env.observation` property
+- [x] Add `skip_reset` parameter to `WebshopMultiProcessEnv.reset()`
+- [x] Add persistence attributes to `WebshopEnvironmentManager`
+- [x] Implement selective reset logic: reset only `completed=True` environments
+- [x] Add memory clearing when `done=True` (episode complete)
+- [x] Update `make_envs()` to pass `persistence_enabled` config
 
 ### Phase 2: Testing
 
+- [x] Example script created: `examples/baseline/webshop_group1_rein_step5.sh` with persistence enabled
 - [ ] Test that environments persist across training steps
 - [ ] Verify memory is preserved until completion
 - [ ] Confirm completed environments get new goals on next reset
@@ -764,14 +773,13 @@ Reasons:
 3. `agent_system/environments/env_manager.py` - Add `WebshopEnvironmentManager` persistence
 4. `agent_system/environments/env_manager.py` (`make_envs`) - Pass config
 
-### Remaining Questions
+### Design Decisions (Confirmed)
 
-1. **Partial Completion Handling:** If `done=True` but `won=False` (wrong item purchased), should we:
-   - Reset anyway (failed attempt, try again with new goal)?
-   - Continue (let agent try again on same goal)?
-   
-   **Recommendation:** Reset on `done=True` regardless of `won` status, since the purchase action is terminal. The current goal cannot be completed anymore once "Buy Now" is clicked.
+1. **Partial Completion Handling:** Reset on `done=True` regardless of `won` status.
+   - Reason: "Buy Now" is terminal - the goal cannot be completed anymore after clicking it.
+   - Implementation: Mark environment as `completed=True` when `done=True`, reset on next training step.
 
-2. **Max Steps per Goal:** Should we limit how many training steps an environment can spend on the same goal?
-   
-   **Recommendation:** Add optional `max_training_steps_per_goal` config to force reset after N training steps on same goal (prevents getting stuck).
+2. **Max Steps per Goal:** Not needed.
+   - The agent will naturally complete or fail goals within reasonable time.
+   - No artificial timeout required.
+
