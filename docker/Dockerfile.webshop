@@ -1,0 +1,62 @@
+# Based on Dockerfile.ngc.vllm0.8 - adapted for WebShop
+FROM nvcr.io/nvidia/pytorch:24.08-py3
+
+ENV MAX_JOBS=32
+ENV VLLM_WORKER_MULTIPROC_METHOD=spawn
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PIP_ROOT_USER_ACTION=ignore
+ENV HF_HUB_ENABLE_HF_TRANSFER="1"
+
+# Install system dependencies
+RUN apt-get update && \
+    apt-get install -y tini git wget curl && \
+    apt-get clean
+
+# Uninstall nv-pytorch fork (same as original)
+RUN pip uninstall -y torch torchvision torchaudio \
+    pytorch-quantization pytorch-triton torch-tensorrt \
+    xgboost transformer_engine flash_attn apex megatron-core grpcio
+
+# Install base packages (matching README for WebShop)
+# Note: WebShop uses vllm==0.8.2
+RUN pip install --no-cache-dir \
+    "torch==2.6.0" --index-url https://download.pytorch.org/whl/cu124
+
+RUN pip install --no-cache-dir \
+    "vllm==0.8.2" \
+    "torchvision==0.21.0" \
+    "torchaudio==2.6.0" \
+    "tensordict==0.6.2" \
+    "transformers[hf_xet]>=4.51.0" \
+    accelerate datasets peft hf-transfer \
+    "numpy<2.0.0" "pyarrow>=15.0.0" pandas \
+    "ray[default]" codetiming hydra-core wandb dill pybind11 \
+    gymnasium==0.29.1
+
+# Install flash-attn (pre-built wheel for Python 3.10)
+RUN wget -nv https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp310-cp310-linux_x86_64.whl && \
+    pip install --no-cache-dir flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp310-cp310-linux_x86_64.whl && \
+    rm -f flash_attn-*.whl
+
+# Install flashinfer
+RUN wget -nv https://github.com/flashinfer-ai/flashinfer/releases/download/v0.2.2.post1/flashinfer_python-0.2.2.post1+cu124torch2.6-cp38-abi3-linux_x86_64.whl && \
+    pip install --no-cache-dir flashinfer_python-0.2.2.post1+cu124torch2.6-cp38-abi3-linux_x86_64.whl && \
+    rm -f flashinfer_python-*.whl
+
+# Fix packages
+RUN pip uninstall -y pynvml nvidia-ml-py && \
+    pip install --no-cache-dir --upgrade \
+    "nvidia-ml-py>=12.560.30" \
+    "fastapi[standard]>=0.115.0" \
+    "optree>=0.13.0" \
+    "pydantic>=2.9" \
+    "grpcio>=1.62.1"
+
+# Install verl
+RUN pip install --no-cache-dir verl[vllm] -U
+
+# WebShop specific dependencies (from README)
+# Note: WebShop itself will be mounted and setup.sh run at runtime
+# or you can bake it in here if you want
+
+WORKDIR /workspace
