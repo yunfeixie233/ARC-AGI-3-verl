@@ -59,7 +59,7 @@ class AlfworldWorker:
     Each actor holds one environment instance.
     """
     
-    def __init__(self, config, seed, base_env):
+    def __init__(self, config, seed, base_env, env_kwargs):
         print(f"[DEBUG] AlfworldWorker.__init__(): Starting initialization with seed {seed}")
         print(f"[DEBUG] AlfworldWorker.__init__(): About to call base_env.init_env()")
         self.env = base_env.init_env(batch_size=1)  # Each worker holds only one sub-environment
@@ -67,22 +67,90 @@ class AlfworldWorker:
         print(f"[DEBUG] AlfworldWorker.__init__(): About to seed environment")
         self.env.seed(seed)
         print(f"[DEBUG] AlfworldWorker.__init__(): Initialization completed successfully")
+        
+        # Persistence support
+        self.persistence_enabled = env_kwargs.pop('persistence_enabled', False)
+        self.first_reset_done = False
+        self.completed = False
+        self.last_text_obs = None
+        self.last_info = None
+        
+        # Episode length tracking
+        self.episode_step_count = 0
+        self.completed_episode_lengths = []
     
     def step(self, action):
         """Execute a step in the environment"""
         actions = [action] 
         
         obs, scores, dones, infos = self.env.step(actions)
+        
+        # Flatten info for local storage
+        info_flat = {}
+        for k, v in infos.items():
+            try:
+                info_flat[k] = v[0]
+            except Exception:
+                info_flat[k] = v
+        info_flat['observation_text'] = obs[0]
+        
+        # Increment episode counter
+        self.episode_step_count += 1
+        
+        # Store last observation/info for skip_reset path
+        self.last_text_obs = obs[0]
+        self.last_info = info_flat
+
+        # Track completion
+        if dones[0]:
+            self.completed_episode_lengths.append(self.episode_step_count)
+            self.completed = True
+            infos['true_episode_length'] = [self.episode_step_count]
+            info_flat['true_episode_length'] = self.episode_step_count
+        
         infos['observation_text'] = obs
         return obs, scores, dones, infos
     
-    def reset(self):
-        """Reset the environment"""
+    def reset(self, skip_reset=False):
+        """Reset the environment with optional skip for persistence."""
         print("[DEBUG] AlfworldWorker.reset(): Starting environment reset")
+        if skip_reset and self.first_reset_done and self.persistence_enabled and not self.completed:
+            # Skip reset, return current observation
+            obs = [self.last_text_obs]
+            info = dict(self.last_info or {})
+            info['did_reset'] = False
+            for k in list(info.keys()):
+                info[k] = [info[k]]
+            return obs, info
+        
+        # Actual reset
         obs, infos = self.env.reset()
         print("[DEBUG] AlfworldWorker.reset(): Environment reset completed")
+        self.first_reset_done = True
+        self.completed = False
+        self.episode_step_count = 0
+        self.last_text_obs = obs[0]
+        
+        # Flatten for storage
+        info_flat = {}
+        for k, v in infos.items():
+            try:
+                info_flat[k] = v[0]
+            except Exception:
+                info_flat[k] = v
+        info_flat['observation_text'] = obs[0]
+        self.last_info = info_flat
+
         infos['observation_text'] = obs
+        infos['did_reset'] = [True]
         return obs, infos
+    
+    def get_episode_statistics(self, clear=True):
+        """Get completed episode lengths and optionally clear buffer."""
+        lengths = self.completed_episode_lengths.copy()
+        if clear:
+            self.completed_episode_lengths = []
+        return lengths
     
     def getobs(self):
         """Get current observation image"""
@@ -105,6 +173,7 @@ class AlfworldEnvs(gym.Env):
         self.multi_modal = (env_type == 'AlfredThorEnv')
         self.num_processes = env_num * group_n
         self.group_n = group_n
+        self.persistence_enabled = env_kwargs.pop('persistence_enabled', False)
 
         # Create Ray remote actors instead of processes
         print(f"[DEBUG] AlfworldEnvs.__init__(): About to create {self.num_processes} workers with resources: {resources_per_worker}")
@@ -112,7 +181,7 @@ class AlfworldEnvs(gym.Env):
         self.workers = []
         for i in range(self.num_processes):
             print(f"[DEBUG] AlfworldEnvs.__init__(): Creating worker {i}/{self.num_processes}")
-            worker = env_worker.remote(config, seed + (i // self.group_n), base_env)
+            worker = env_worker.remote(config, seed + (i // self.group_n), base_env, {'persistence_enabled': self.persistence_enabled})
             self.workers.append(worker)
             print(f"[DEBUG] AlfworldEnvs.__init__(): Worker {i} created successfully")
 
@@ -154,7 +223,7 @@ class AlfworldEnvs(gym.Env):
 
         return text_obs_list, image_obs_list, rewards_list, dones_list, info_list
 
-    def reset(self):
+    def reset(self, skip_reset=False):
         """
         Send the reset command to all workers at once and collect initial obs/info from each environment.
         """
@@ -167,7 +236,7 @@ class AlfworldEnvs(gym.Env):
         futures = []
         for i, worker in enumerate(self.workers):
             print(f"[DEBUG] AlfworldEnvs.reset(): Sending reset to worker {i}")
-            future = worker.reset.remote()
+            future = worker.reset.remote(skip_reset=skip_reset)
             futures.append(future)
 
         print(f"[DEBUG] AlfworldEnvs.reset(): Waiting for {len(futures)} workers to complete reset")
@@ -216,6 +285,29 @@ class AlfworldEnvs(gym.Env):
         # Kill all Ray actors
         for worker in self.workers:
             ray.kill(worker)
+
+    def get_episode_statistics(self, clear=True):
+        """Aggregate episode statistics from all workers."""
+        futures = []
+        for worker in self.workers:
+            future = worker.get_episode_statistics.remote(clear=clear)
+            futures.append(future)
+        
+        results = ray.get(futures)
+        all_episode_lengths = []
+        for worker_lengths in results:
+            all_episode_lengths.extend(worker_lengths)
+        
+        if not all_episode_lengths:
+            return None
+        
+        return {
+            'episode_lengths': all_episode_lengths,
+            'num_completed': len(all_episode_lengths),
+            'mean_length': np.mean(all_episode_lengths),
+            'min_length': np.min(all_episode_lengths),
+            'max_length': np.max(all_episode_lengths),
+        }
 
 def build_alfworld_envs(alf_config_path, seed, env_num, group_n, resources_per_worker, is_train=True, env_kwargs={}):
     return AlfworldEnvs(alf_config_path, seed, env_num, group_n, resources_per_worker, is_train, env_kwargs)

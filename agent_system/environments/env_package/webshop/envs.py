@@ -34,12 +34,26 @@ class WebshopWorker:
         sys.path.append(project_root)
         from web_agent_site.envs import WebAgentTextEnv  # noqa: WPS433 (runtime import)
         
+        # Extract persistence flag before passing to env
+        self.persistence_enabled = env_kwargs.pop('persistence_enabled', False)
+        self.first_reset_done = False
+        self.current_session_idx = None
+        self.completed = False  # Track if episode is done (need reset on next training step)
+        
+        # Episode length tracking for persistence mode
+        self.episode_step_count = 0  # Steps in current episode
+        self.completed_episode_lengths = []  # Buffer for completed episodes
+        
         env_kwargs['seed'] = seed
         self.env = gym.make('WebAgentTextEnv-v0', **env_kwargs)
     
     def step(self, action):
         """Execute a step in the environment"""
         obs, reward, done, info = self.env.step(action)
+        
+        # Increment episode step counter
+        self.episode_step_count += 1
+        
         info = dict(info or {})  # make a *copy* so we can mutate safely
         info['available_actions'] = self.env.get_available_actions()
         info['task_score'] = reward
@@ -51,15 +65,54 @@ class WebshopWorker:
         else:
             info['won'] = False
             reward = 0
+        
+        # Track completion for persistence - reset on next training step when done=True
+        # (regardless of won status, since "Buy Now" is terminal)
+        if done:
+            # Record completed episode length
+            self.completed_episode_lengths.append(self.episode_step_count)
+            self.completed = True
+            info['true_episode_length'] = self.episode_step_count
 
         return obs, reward, done, info
     
-    def reset(self, idx):
-        """Reset the environment with given session index"""
+    def reset(self, idx, skip_reset=False):
+        """Reset the environment with given session index.
+        
+        Args:
+            idx: Session index (goal) to use. Ignored if skip_reset=True and not completed.
+            skip_reset: If True and persistence is enabled, skip reset unless completed.
+        
+        Returns:
+            obs: Current observation
+            info: Dict containing 'available_actions', 'won', 'did_reset' (True if actual reset)
+        """
+        # Persistence path: skip reset if enabled, initialized, and NOT completed
+        if skip_reset and self.first_reset_done and self.persistence_enabled:
+            if self.completed:
+                # Environment completed (done=True occurred), do actual reset with new goal
+                self.completed = False
+                # Fall through to normal reset below
+            else:
+                # Continue from current state without reset
+                obs = self.env.observation  # Use property access
+                info = {
+                    'available_actions': self.env.get_available_actions(),
+                    'won': False,
+                    'did_reset': False  # Indicate we skipped reset
+                }
+                return obs, info
+        
+        # Normal reset path
         obs, info = self.env.reset(session=idx)
+        self.current_session_idx = idx
+        self.first_reset_done = True
+        self.completed = False
+        self.episode_step_count = 0  # Reset episode step counter for new episode
         info = dict(info or {})
         info['available_actions'] = self.env.get_available_actions()
         info['won'] = False
+        info['did_reset'] = True  # Indicate actual reset occurred
         return obs, info
     
     def render(self, mode_for_render):
@@ -74,6 +127,20 @@ class WebshopWorker:
     def get_goals(self):
         """Get environment goals"""
         return self.env.server.goals
+    
+    def get_episode_statistics(self, clear=True):
+        """Get completed episode lengths and optionally clear buffer.
+        
+        Args:
+            clear: If True, clear the buffer after reading
+        
+        Returns:
+            List of episode lengths for completed episodes
+        """
+        lengths = self.completed_episode_lengths.copy()
+        if clear:
+            self.completed_episode_lengths = []
+        return lengths
     
     def close(self):
         """Close the environment"""
@@ -172,14 +239,22 @@ class WebshopMultiProcessEnv(gym.Env):
 
         return obs_list, reward_list, done_list, info_list
 
-    def reset(self):
+    def reset(self, skip_reset=False):
+        """Reset environments.
+        
+        Args:
+            skip_reset: If True, workers decide individually whether to reset
+                        based on their persistence_enabled and completed status.
+                        Workers that are completed will get new goals.
+        """
+        # Always generate goal indices (needed for completed workers in skip_reset mode)
         idx = self._rng.choice(self.goal_idxs, size=self.env_num, replace=False)
         idx = np.repeat(idx, self.group_n).tolist()
 
         # Send reset commands to all workers
         futures = []
         for worker, i in zip(self._workers, idx):
-            future = worker.reset.remote(i)
+            future = worker.reset.remote(i, skip_reset=skip_reset)
             futures.append(future)
 
         # Collect results
@@ -206,6 +281,38 @@ class WebshopMultiProcessEnv(gym.Env):
             futures.append(future)
         
         return ray.get(futures)
+    
+    def get_episode_statistics(self, clear=True):
+        """Aggregate episode statistics from all workers.
+        
+        Args:
+            clear: If True, clear worker buffers after reading
+        
+        Returns:
+            Dict with episode statistics or None if no completions
+        """
+        futures = []
+        for worker in self._workers:
+            future = worker.get_episode_statistics.remote(clear=clear)
+            futures.append(future)
+        
+        results = ray.get(futures)
+        
+        # Flatten all episode lengths from all workers
+        all_episode_lengths = []
+        for worker_lengths in results:
+            all_episode_lengths.extend(worker_lengths)
+        
+        if not all_episode_lengths:
+            return None
+        
+        return {
+            'episode_lengths': all_episode_lengths,
+            'num_completed': len(all_episode_lengths),
+            'mean_length': np.mean(all_episode_lengths),
+            'min_length': np.min(all_episode_lengths),
+            'max_length': np.max(all_episode_lengths),
+        }
 
     # ------------------------------------------------------------------
     # Clean‑up ----------------------------------------------------------

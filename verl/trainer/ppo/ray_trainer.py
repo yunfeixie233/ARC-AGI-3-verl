@@ -1171,6 +1171,17 @@ class RayPPOTrainer:
                                                                 global_step=self.global_steps,
                                                                 )
                         
+                        # Collect persistence mode episode statistics (backward compatible)
+                        if hasattr(self.envs, 'get_episode_statistics'):
+                            episode_stats = self.envs.get_episode_statistics(clear=True)
+                            if episode_stats is not None:
+                                metrics.update({
+                                    'train/true_episode_length_mean': float(episode_stats['mean_length']),
+                                    'train/true_episode_length_min': float(episode_stats['min_length']),
+                                    'train/true_episode_length_max': float(episode_stats['max_length']),
+                                    'train/completed_episodes_count': int(episode_stats['num_completed']),
+                                })
+                        
                         # Skip this iteration if rollout failed and drop_failed_rollouts=True
                         if gen_batch_output is None or len(gen_batch_output.batch) == 0:
                             print(f"[Step {self.global_steps}] Skipping training iteration due to failed rollout (drop_failed_rollouts=True)")

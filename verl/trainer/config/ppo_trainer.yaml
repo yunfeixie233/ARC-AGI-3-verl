@@ -292,7 +292,8 @@ ray_init:
 env:
   env_name: alfworld/AlfredTWEnv
   seed: 0
-  max_steps: 50
+  max_steps: 50  # Max steps per training rollout (with persistence, env persists across rollouts)
+  val_max_steps: 50  # Max steps for validation rollout (no persistence, must complete in single rollout)
   history_length: 2
   resources_per_worker: # resources for each env worker
     num_cpus: 0.1

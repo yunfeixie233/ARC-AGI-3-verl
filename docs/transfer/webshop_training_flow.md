@@ -23,7 +23,8 @@ The verl-agent training system consists of several key components:
 env_num       : Number of unique tasks (prompts/goals)
 group_n       : Number of rollouts per task (for group-based algorithms)
 num_processes : env_num * group_n (total parallel environments)
-max_steps     : Maximum steps per episode
+max_steps     : Maximum steps per training rollout (with persistence, env can span rollouts)
+val_max_steps : Maximum steps per validation episode (no persistence)
 ```
 
 ### 2.2 Environment Grouping
@@ -76,8 +77,9 @@ This means:
 The `vanilla_multi_turn_loop` method collects trajectories:
 
 ```python
-# For each step in range(config.env.max_steps):
-for _step in range(self.config.env.max_steps):
+# Training: max_steps per rollout; Validation: val_max_steps per episode
+max_steps = self.config.env.max_steps if is_train else self.config.env.val_max_steps
+for _step in range(max_steps):
     # 1. Preprocess observations into model input format
     batch = self.preprocess_batch(gen_batch=gen_batch, obs=obs)
     
@@ -321,7 +323,8 @@ for batch_dict in train_dataloader:
 env:
   rollout:
     n: 8  # group_n: number of rollouts per task
-  max_steps: 10  # maximum steps per episode
+  max_steps: 10       # steps per training rollout (persistence can span rollouts)
+  val_max_steps: 15   # steps per validation episode (no persistence)
 
 # Algorithm configuration  
 algorithm:
