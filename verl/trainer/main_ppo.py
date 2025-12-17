@@ -44,6 +44,34 @@ def run_ppo(config) -> None:
     ray.get(runner.run.remote(config))
 
 
+def validate_persistence_config(config):
+    """Validate persistence mode configuration.
+    
+    Raises AssertionError if configuration is invalid.
+    """
+    enable_persistence = config.env.get('enable_persistence', False)
+    
+    if enable_persistence:
+        # Persistence mode: MUST use new config, CANNOT use old max_steps
+        assert config.env.get('max_steps_per_training') is not None, \
+            "enable_persistence=True requires env.max_steps_per_training"
+        assert config.env.get('max_steps_per_env') is not None, \
+            "enable_persistence=True requires env.max_steps_per_env"
+        assert config.env.max_steps_per_env >= config.env.max_steps_per_training, \
+            f"max_steps_per_env ({config.env.max_steps_per_env}) must be >= max_steps_per_training ({config.env.max_steps_per_training})"
+        
+        # STRICT: Fail if old config is used with persistence
+        if config.env.get('max_steps') is not None:
+            raise AssertionError(
+                "enable_persistence=True cannot use env.max_steps. "
+                "Use env.max_steps_per_training and env.max_steps_per_env instead."
+            )
+    else:
+        # Non-persistence mode: MUST use max_steps
+        assert config.env.get('max_steps') is not None, \
+            "enable_persistence=False requires env.max_steps"
+
+
 @ray.remote(num_cpus=1)  # please make sure main_task is not scheduled on head
 class TaskRunner:
     def run(self, config):
@@ -56,6 +84,9 @@ class TaskRunner:
 
         pprint(OmegaConf.to_container(config, resolve=True))  # resolve=True will eval symbol values
         OmegaConf.resolve(config)
+
+        # Validate persistence mode configuration
+        validate_persistence_config(config)
 
         # download the checkpoint from hdfs
         local_path = copy_to_local(config.actor_rollout_ref.model.path, use_shm=config.actor_rollout_ref.model.get("use_shm", False))

@@ -1181,6 +1181,9 @@ class RayPPOTrainer:
                                     'train/true_episode_length_max': float(episode_stats['max_length']),
                                     'train/completed_episodes_count': int(episode_stats['num_completed']),
                                 })
+                                # Add forced resets count if available
+                                if 'forced_resets' in episode_stats:
+                                    metrics['train/forced_resets_count'] = int(episode_stats['forced_resets'])
                         
                         # Skip this iteration if rollout failed and drop_failed_rollouts=True
                         if gen_batch_output is None or len(gen_batch_output.batch) == 0:

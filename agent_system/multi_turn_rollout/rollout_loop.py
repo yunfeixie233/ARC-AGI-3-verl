@@ -587,13 +587,21 @@ class TrajectoryCollector:
                 wandb_image = wandb.Image(obs_image) if obs_image is not None else None
                 
                 # Format success metrics
+                # Note: Some arrays in success dict may have fewer elements than batch_size
+                # (e.g., task-specific success rates in ALFWorld only have entries for matching tasks)
+                # These task-specific arrays are NOT indexed by trajectory, so we skip them.
+                # Only include metrics that have one entry per trajectory (len == batch_size).
+                batch_size = len(total_batch_list)
                 success_metrics = []
                 for k, v in success.items():
                     if isinstance(v, np.ndarray):
-                        value = float(v[traj_idx])
+                        if len(v) == batch_size:
+                            value = float(v[traj_idx])
+                            success_metrics.append(f"{k}: {value:.4f}")
+                        # Skip task-specific metrics that don't align with trajectory indices
                     else:
                         value = float(v)
-                    success_metrics.append(f"{k}: {value:.4f}")
+                        success_metrics.append(f"{k}: {value:.4f}")
                 success_metrics_str = ", ".join(success_metrics)
                 
                 # Create table row for this step
@@ -651,13 +659,21 @@ class TrajectoryCollector:
                 wandb_image = wandb.Image(obs_image) if obs_image is not None else None
                 
                 # Format success metrics
+                # Note: Some arrays in success dict may have fewer elements than batch_size
+                # (e.g., task-specific success rates in ALFWorld only have entries for matching tasks)
+                # These task-specific arrays are NOT indexed by trajectory, so we skip them.
+                # Only include metrics that have one entry per trajectory (len == batch_size).
+                batch_size = len(episode_rewards)
                 success_metrics = []
                 for k, v in success.items():
                     if isinstance(v, np.ndarray):
-                        value = float(v[traj_idx])
+                        if len(v) == batch_size:
+                            value = float(v[traj_idx])
+                            success_metrics.append(f"{k}: {value:.4f}")
+                        # Skip task-specific metrics that don't align with trajectory indices
                     else:
                         value = float(v)
-                    success_metrics.append(f"{k}: {value:.4f}")
+                        success_metrics.append(f"{k}: {value:.4f}")
                 success_metrics_str = ", ".join(success_metrics)
                 
                 # Create table row for this step
@@ -1158,8 +1174,12 @@ class TrajectoryCollector:
             max_retry_attempts = 1
         
         # Determine max steps based on training or validation mode
+        # In persistence mode, use max_steps_per_training for training
         if is_train:
-            max_steps = self.config.env.max_steps
+            if self.config.env.get('enable_persistence', False):
+                max_steps = self.config.env.max_steps_per_training
+            else:
+                max_steps = self.config.env.max_steps
         else:
             max_steps = self.config.env.val_max_steps
         

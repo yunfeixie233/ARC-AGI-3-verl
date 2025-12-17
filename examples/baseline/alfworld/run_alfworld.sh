@@ -1,3 +1,5 @@
+export LD_LIBRARY_PATH=/ephemeral/games-workspace/conda/envs/verl-agent-webshop/lib/python3.10/site-packages/nvidia/nvjitlink/lib:$LD_LIBRARY_PATH
+
 set -x
 if [ ! -f .env ]; then
     echo "Error: .env file not found!"
@@ -94,6 +96,6 @@ python3 -m verl.trainer.main_ppo \
     trainer.n_gpus_per_node=2 \
     trainer.nnodes=1 \
     trainer.save_freq=-1 \
-    trainer.test_freq=15 \
-    trainer.total_epochs=450 \
+    trainer.test_freq=5 \
+    trainer.total_epochs=150 \
     trainer.val_before_train=True $@

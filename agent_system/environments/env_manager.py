@@ -205,6 +205,12 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
         dones = to_numpy(dones)
 
         return next_observations, rewards, dones, infos
+
+    def get_episode_statistics(self, clear=True):
+        """Get episode statistics from underlying environments (if supported)."""
+        if hasattr(self.envs, 'get_episode_statistics'):
+            return self.envs.get_episode_statistics(clear=clear)
+        return None
     
     def _extract_single_task(self, single_obs: str) -> str:
         task_start = single_obs.find('Your task is to: ')
@@ -837,14 +843,22 @@ def make_envs(config):
         env_kwargs = {
             'eval_dataset': 'eval_in_distribution', # 'eval_in_distribution' or 'eval_out_of_distribution'
         }
-        if 'enable_persistence' in config.env:
-            env_kwargs['persistence_enabled'] = config.env.enable_persistence
+        # Add persistence support for training environments
+        if config.env.get('enable_persistence', False):
+            env_kwargs['persistence_enabled'] = True
+            env_kwargs['max_steps_per_env'] = config.env.max_steps_per_env
+            # Optional forced reset penalty
+            if config.env.get('enable_forced_reset_penalty', False):
+                env_kwargs['enable_forced_reset_penalty'] = True
+                env_kwargs['forced_reset_penalty_value'] = config.env.get('forced_reset_penalty_value', -1.0)
         
         _envs = build_alfworld_envs(alf_config_path, config.env.seed, config.data.train_batch_size, group_n, is_train=True, env_kwargs=env_kwargs, resources_per_worker=resources_per_worker)
         
         # Validation environments should NOT use persistence
-        val_env_kwargs = env_kwargs.copy()
-        val_env_kwargs['persistence_enabled'] = False
+        val_env_kwargs = {
+            'eval_dataset': 'eval_in_distribution',
+            'persistence_enabled': False,
+        }
         _val_envs = build_alfworld_envs(alf_config_path, config.env.seed + 1000, config.data.val_batch_size, 1, is_train=False, env_kwargs=val_env_kwargs, resources_per_worker=resources_per_worker)
         
         projection_f = partial(alfworld_projection)
@@ -946,12 +960,23 @@ def make_envs(config):
         # Add persistence support for training environments
         if config.env.get('enable_persistence', False):
             env_kwargs['persistence_enabled'] = True
+            env_kwargs['max_steps_per_env'] = config.env.max_steps_per_env
+            # Optional forced reset penalty
+            if config.env.get('enable_forced_reset_penalty', False):
+                env_kwargs['enable_forced_reset_penalty'] = True
+                env_kwargs['forced_reset_penalty_value'] = config.env.get('forced_reset_penalty_value', -1.0)
         
         _envs = build_webshop_envs(seed=config.env.seed, env_num=config.data.train_batch_size, group_n=group_n, is_train=True, env_kwargs=env_kwargs, resources_per_worker=resources_per_worker)
         
         # Validation environments should NOT use persistence (always reset for consistency)
-        val_env_kwargs = env_kwargs.copy()
-        val_env_kwargs['persistence_enabled'] = False
+        val_env_kwargs = {
+            'observation_mode': 'text',
+            'num_products': None,
+            'human_goals': config.env.webshop.human_goals,
+            'file_path': file_path,
+            'attr_path': attr_path,
+            'persistence_enabled': False,
+        }
         _val_envs = build_webshop_envs(seed=config.env.seed + 1000, env_num=config.data.val_batch_size, group_n=1, is_train=False, env_kwargs=val_env_kwargs, resources_per_worker=resources_per_worker)
 
         projection_f = partial(webshop_projection)

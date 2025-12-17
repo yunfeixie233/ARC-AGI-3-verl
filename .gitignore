@@ -11,6 +11,7 @@
 **/detailed_trajectories
 **/rollout_logs
 **/alfworld-cache
+docker/
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

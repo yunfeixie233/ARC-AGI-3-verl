@@ -1,4 +1,7 @@
-# Based on Dockerfile.ngc.vllm0.8 - adapted for WebShop
+# Dockerfile for verl-agent with WebShop environment
+# Based on: https://github.com/langfengQ/verl-agent
+# WebShop requires Python 3.10
+
 FROM nvcr.io/nvidia/pytorch:24.08-py3
 
 ENV MAX_JOBS=32
@@ -8,20 +11,30 @@ ENV PIP_ROOT_USER_ACTION=ignore
 ENV HF_HUB_ENABLE_HF_TRANSFER="1"
 
 # Install system dependencies
+# openjdk-11 is required by WebShop search engine (pyserini/lucene)
 RUN apt-get update && \
-    apt-get install -y tini git wget curl && \
-    apt-get clean
+    apt-get install -y tini git wget curl openjdk-11-jdk && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
 
-# Uninstall nv-pytorch fork (same as original)
+# Set JAVA_HOME for pyserini
+ENV JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64
+
+# Uninstall nv-pytorch fork to avoid conflicts
 RUN pip uninstall -y torch torchvision torchaudio \
     pytorch-quantization pytorch-triton torch-tensorrt \
-    xgboost transformer_engine flash_attn apex megatron-core grpcio
+    xgboost transformer_engine flash_attn apex megatron-core grpcio || true
 
-# Install base packages (matching README for WebShop)
-# Note: WebShop uses vllm==0.8.2
+# Install PyTorch 2.6.0 (WebShop compatible version)
 RUN pip install --no-cache-dir \
     "torch==2.6.0" --index-url https://download.pytorch.org/whl/cu124
 
+# Install flash-attn (pre-built wheel for Python 3.10, CUDA 12, torch 2.6)
+RUN wget -nv https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp310-cp310-linux_x86_64.whl && \
+    pip install --no-cache-dir flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp310-cp310-linux_x86_64.whl && \
+    rm -f flash_attn-*.whl
+
+# Install vllm and core packages for verl-agent
 RUN pip install --no-cache-dir \
     "vllm==0.8.2" \
     "torchvision==0.21.0" \
@@ -33,18 +46,13 @@ RUN pip install --no-cache-dir \
     "ray[default]" codetiming hydra-core wandb dill pybind11 \
     gymnasium==0.29.1
 
-# Install flash-attn (pre-built wheel for Python 3.10)
-RUN wget -nv https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp310-cp310-linux_x86_64.whl && \
-    pip install --no-cache-dir flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp310-cp310-linux_x86_64.whl && \
-    rm -f flash_attn-*.whl
-
 # Install flashinfer
 RUN wget -nv https://github.com/flashinfer-ai/flashinfer/releases/download/v0.2.2.post1/flashinfer_python-0.2.2.post1+cu124torch2.6-cp38-abi3-linux_x86_64.whl && \
     pip install --no-cache-dir flashinfer_python-0.2.2.post1+cu124torch2.6-cp38-abi3-linux_x86_64.whl && \
     rm -f flashinfer_python-*.whl
 
 # Fix packages
-RUN pip uninstall -y pynvml nvidia-ml-py && \
+RUN pip uninstall -y pynvml nvidia-ml-py || true && \
     pip install --no-cache-dir --upgrade \
     "nvidia-ml-py>=12.560.30" \
     "fastapi[standard]>=0.115.0" \
@@ -52,11 +60,53 @@ RUN pip uninstall -y pynvml nvidia-ml-py && \
     "pydantic>=2.9" \
     "grpcio>=1.62.1"
 
-# Install verl
-RUN pip install --no-cache-dir verl[vllm] -U
+# Install WebShop dependencies
+# These replace the conda packages from setup.sh:
+#   - conda install mkl -> mkl via pip
+#   - conda install faiss-cpu -> faiss-cpu via pip
+#   - conda install openjdk=11 -> already installed via apt
+RUN pip install --no-cache-dir \
+    mkl \
+    faiss-cpu \
+    beautifulsoup4==4.11.1 \
+    cleantext==1.1.4 \
+    env==0.1.0 \
+    Flask==2.1.2 \
+    gdown \
+    "gradio==4.26.0" \
+    "gym==0.24.0" \
+    pyserini==0.17.0 \
+    pytest==8.3.5 \
+    PyYAML==6.0.2 \
+    rank_bm25==0.2.2 \
+    requests==2.27.1 \
+    requests_mock \
+    rich==12.4.4 \
+    scikit_learn \
+    selenium==4.2.0 \
+    spacy==3.7.2 \
+    thefuzz==0.19.0 \
+    train==0.0.5 \
+    tqdm==4.64.0 \
+    Werkzeug==2.1.0
 
-# WebShop specific dependencies (from README)
-# Note: WebShop itself will be mounted and setup.sh run at runtime
-# or you can bake it in here if you want
+# Download spaCy models (required by WebShop)
+RUN python -m spacy download en_core_web_lg && \
+    python -m spacy download en_core_web_sm
+
+# Clone verl-agent repository from GitHub
+# This makes the image self-contained and usable on any server
+RUN git clone https://github.com/langfengQ/verl-agent.git /workspace/verl-agent
+
+WORKDIR /workspace/verl-agent
+
+# Install verl-agent in editable mode
+RUN pip install --no-cache-dir -e .
+
+# Note: WebShop data files need to be downloaded separately or mounted at runtime
+# The data directory should be at: ./agent_system/environments/env_package/webshop/webshop/data/
+# After mounting data, you may need to build the search engine index:
+#   cd ./agent_system/environments/env_package/webshop/webshop/search_engine
+#   ./run_indexing.sh
 
 WORKDIR /workspace

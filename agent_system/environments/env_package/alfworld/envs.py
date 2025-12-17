@@ -78,6 +78,15 @@ class AlfworldWorker:
         # Episode length tracking
         self.episode_step_count = 0
         self.completed_episode_lengths = []
+        
+        # Max steps per env and forced reset penalty (persistence mode)
+        self.max_steps_per_env = env_kwargs.pop('max_steps_per_env', None)
+        self.enable_forced_reset_penalty = env_kwargs.pop('enable_forced_reset_penalty', False)
+        self.forced_reset_penalty_value = env_kwargs.pop('forced_reset_penalty_value', -1.0)
+        self.forced_reset_count = 0  # Track forced resets for metrics
+        
+        # Store multi_modal flag for reward computation
+        self.multi_modal = (config['env']['type'] == 'AlfredThorEnv')
     
     def step(self, action):
         """Execute a step in the environment"""
@@ -93,6 +102,7 @@ class AlfworldWorker:
             except Exception:
                 info_flat[k] = v
         info_flat['observation_text'] = obs[0]
+        info_flat['forced_reset'] = False  # Default: not a forced reset
         
         # Increment episode counter
         self.episode_step_count += 1
@@ -100,6 +110,25 @@ class AlfworldWorker:
         # Store last observation/info for skip_reset path
         self.last_text_obs = obs[0]
         self.last_info = info_flat
+        
+        # Check if agent won (for forced reset penalty logic)
+        won = info_flat['won'] if 'won' in info_flat else False
+        
+        # Force reset if max_steps_per_env reached and episode not naturally completed
+        # Only apply forced reset penalty if agent did NOT win (no reward earned)
+        if self.max_steps_per_env is not None and self.episode_step_count >= self.max_steps_per_env:
+            if not dones[0]:
+                dones = [True]  # Force done
+                info_flat['forced_reset'] = True
+                infos['forced_reset'] = [True]
+                self.forced_reset_count += 1
+                # Apply penalty only if enabled AND agent did not win
+                if self.enable_forced_reset_penalty and not won:
+                    # scores is a list, we need to modify it
+                    # Note: AlfWorld uses compute_reward() in AlfworldEnvs.step() for actual reward
+                    # We add a flag here, actual penalty applied in AlfworldEnvs.step()
+                    info_flat['apply_forced_reset_penalty'] = True
+                    infos['apply_forced_reset_penalty'] = [True]
 
         # Track completion
         if dones[0]:
@@ -146,11 +175,17 @@ class AlfworldWorker:
         return obs, infos
     
     def get_episode_statistics(self, clear=True):
-        """Get completed episode lengths and optionally clear buffer."""
+        """Get completed episode lengths and forced reset count.
+        
+        Returns:
+            Dict with 'lengths' (List[int]) and 'forced_resets' (int)
+        """
         lengths = self.completed_episode_lengths.copy()
+        forced_count = self.forced_reset_count
         if clear:
             self.completed_episode_lengths = []
-        return lengths
+            self.forced_reset_count = 0
+        return {'lengths': lengths, 'forced_resets': forced_count}
     
     def getobs(self):
         """Get current observation image"""
@@ -173,15 +208,30 @@ class AlfworldEnvs(gym.Env):
         self.multi_modal = (env_type == 'AlfredThorEnv')
         self.num_processes = env_num * group_n
         self.group_n = group_n
+        
+        # Extract persistence config before passing to workers
         self.persistence_enabled = env_kwargs.pop('persistence_enabled', False)
+        max_steps_per_env = env_kwargs.pop('max_steps_per_env', None)
+        enable_forced_reset_penalty = env_kwargs.pop('enable_forced_reset_penalty', False)
+        forced_reset_penalty_value = env_kwargs.pop('forced_reset_penalty_value', -1.0)
+        
+        # Store penalty config for use in step()
+        self.enable_forced_reset_penalty = enable_forced_reset_penalty
+        self.forced_reset_penalty_value = forced_reset_penalty_value
 
         # Create Ray remote actors instead of processes
         print(f"[DEBUG] AlfworldEnvs.__init__(): About to create {self.num_processes} workers with resources: {resources_per_worker}")
         env_worker = ray.remote(**resources_per_worker)(AlfworldWorker)
         self.workers = []
+        worker_env_kwargs = {
+            'persistence_enabled': self.persistence_enabled,
+            'max_steps_per_env': max_steps_per_env,
+            'enable_forced_reset_penalty': enable_forced_reset_penalty,
+            'forced_reset_penalty_value': forced_reset_penalty_value,
+        }
         for i in range(self.num_processes):
             print(f"[DEBUG] AlfworldEnvs.__init__(): Creating worker {i}/{self.num_processes}")
-            worker = env_worker.remote(config, seed + (i // self.group_n), base_env, {'persistence_enabled': self.persistence_enabled})
+            worker = env_worker.remote(config, seed + (i // self.group_n), base_env, dict(worker_env_kwargs))
             self.workers.append(worker)
             print(f"[DEBUG] AlfworldEnvs.__init__(): Worker {i} created successfully")
 
@@ -214,7 +264,14 @@ class AlfworldEnvs(gym.Env):
             info_list.append(info)
 
             self.prev_admissible_commands[i] = info['admissible_commands']
-            rewards_list.append(compute_reward(info, self.multi_modal))
+            reward = compute_reward(info, self.multi_modal)
+            
+            # Apply forced reset penalty if flagged by worker
+            # Penalty only applied if agent did NOT win (reward == 0)
+            if info.get('apply_forced_reset_penalty', False) and reward == 0:
+                reward += self.forced_reset_penalty_value
+            
+            rewards_list.append(reward)
 
         if self.multi_modal:
             image_obs_list = self.getobs()
@@ -295,8 +352,10 @@ class AlfworldEnvs(gym.Env):
         
         results = ray.get(futures)
         all_episode_lengths = []
-        for worker_lengths in results:
-            all_episode_lengths.extend(worker_lengths)
+        total_forced_resets = 0
+        for worker_stats in results:
+            all_episode_lengths.extend(worker_stats['lengths'])
+            total_forced_resets += worker_stats['forced_resets']
         
         if not all_episode_lengths:
             return None
@@ -307,6 +366,7 @@ class AlfworldEnvs(gym.Env):
             'mean_length': np.mean(all_episode_lengths),
             'min_length': np.min(all_episode_lengths),
             'max_length': np.max(all_episode_lengths),
+            'forced_resets': total_forced_resets,
         }
 
 def build_alfworld_envs(alf_config_path, seed, env_num, group_n, resources_per_worker, is_train=True, env_kwargs={}):

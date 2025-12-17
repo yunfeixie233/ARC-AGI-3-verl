@@ -292,8 +292,15 @@ ray_init:
 env:
   env_name: alfworld/AlfredTWEnv
   seed: 0
-  max_steps: 50  # Max steps per training rollout (with persistence, env persists across rollouts)
+  # Non-persistence mode config (enable_persistence=False or omitted)
+  max_steps: 50  # Max steps per training rollout (each env resets after each training step)
   val_max_steps: 50  # Max steps for validation rollout (no persistence, must complete in single rollout)
+  # Persistence mode config (enable_persistence=True)
+  # When enable_persistence=True, use max_steps_per_training and max_steps_per_env instead of max_steps
+  max_steps_per_training: null  # Required if enable_persistence=True: steps per training step
+  max_steps_per_env: null       # Required if enable_persistence=True: max total episode steps before forced reset
+  enable_forced_reset_penalty: False  # If True, apply penalty when forced reset (max_steps_per_env reached without winning)
+  forced_reset_penalty_value: -1.0    # Penalty value for forced reset (default: -1.0, 10% of win reward)
   history_length: 2
   resources_per_worker: # resources for each env worker
     num_cpus: 0.1

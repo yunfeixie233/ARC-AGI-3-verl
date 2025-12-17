@@ -1,3 +1,4 @@
+export LD_LIBRARY_PATH=/ephemeral/games-workspace/conda/envs/verl-agent-webshop/lib/python3.10/site-packages/nvidia/nvjitlink/lib:$LD_LIBRARY_PATH
 set -x
 if [ ! -f .env ]; then
     echo "Error: .env file not found!"
@@ -52,7 +53,7 @@ python3 -m verl.trainer.main_ppo \
     data.val_files=./data/text/test.parquet \
     data.train_batch_size=$train_data_size \
     data.val_batch_size=$val_data_size \
-    data.max_prompt_length=2048 \
+    data.max_prompt_length=4096 \
     data.max_response_length=512 \
     data.filter_overlong_prompts=True \
     data.truncation='error' \

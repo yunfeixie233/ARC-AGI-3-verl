@@ -44,6 +44,12 @@ class WebshopWorker:
         self.episode_step_count = 0  # Steps in current episode
         self.completed_episode_lengths = []  # Buffer for completed episodes
         
+        # Max steps per env and forced reset penalty (persistence mode)
+        self.max_steps_per_env = env_kwargs.pop('max_steps_per_env', None)
+        self.enable_forced_reset_penalty = env_kwargs.pop('enable_forced_reset_penalty', False)
+        self.forced_reset_penalty_value = env_kwargs.pop('forced_reset_penalty_value', -1.0)
+        self.forced_reset_count = 0  # Track forced resets for metrics
+        
         env_kwargs['seed'] = seed
         self.env = gym.make('WebAgentTextEnv-v0', **env_kwargs)
     
@@ -57,6 +63,7 @@ class WebshopWorker:
         info = dict(info or {})  # make a *copy* so we can mutate safely
         info['available_actions'] = self.env.get_available_actions()
         info['task_score'] = reward
+        info['forced_reset'] = False  # Default: not a forced reset
 
         # Redefine reward. We only use rule-based reward - win for 10, lose for 0.
         if done and reward == 1.0:
@@ -65,6 +72,17 @@ class WebshopWorker:
         else:
             info['won'] = False
             reward = 0
+        
+        # Force reset if max_steps_per_env reached and episode not naturally completed
+        # Penalty is applied because: if we're inside 'if not done:', the agent did not win
+        # (won=True only happens when done=True and reward=1.0 from env)
+        if self.max_steps_per_env is not None and self.episode_step_count >= self.max_steps_per_env:
+            if not done:
+                done = True
+                info['forced_reset'] = True
+                self.forced_reset_count += 1
+                if self.enable_forced_reset_penalty:
+                    reward += self.forced_reset_penalty_value
         
         # Track completion for persistence - reset on next training step when done=True
         # (regardless of won status, since "Buy Now" is terminal)
@@ -129,18 +147,20 @@ class WebshopWorker:
         return self.env.server.goals
     
     def get_episode_statistics(self, clear=True):
-        """Get completed episode lengths and optionally clear buffer.
+        """Get completed episode lengths and forced reset count.
         
         Args:
             clear: If True, clear the buffer after reading
         
         Returns:
-            List of episode lengths for completed episodes
+            Dict with 'lengths' (List[int]) and 'forced_resets' (int)
         """
         lengths = self.completed_episode_lengths.copy()
+        forced_count = self.forced_reset_count
         if clear:
             self.completed_episode_lengths = []
-        return lengths
+            self.forced_reset_count = 0
+        return {'lengths': lengths, 'forced_resets': forced_count}
     
     def close(self):
         """Close the environment"""
@@ -298,10 +318,12 @@ class WebshopMultiProcessEnv(gym.Env):
         
         results = ray.get(futures)
         
-        # Flatten all episode lengths from all workers
+        # Flatten all episode lengths and sum forced resets from all workers
         all_episode_lengths = []
-        for worker_lengths in results:
-            all_episode_lengths.extend(worker_lengths)
+        total_forced_resets = 0
+        for worker_stats in results:
+            all_episode_lengths.extend(worker_stats['lengths'])
+            total_forced_resets += worker_stats['forced_resets']
         
         if not all_episode_lengths:
             return None
@@ -312,6 +334,7 @@ class WebshopMultiProcessEnv(gym.Env):
             'mean_length': np.mean(all_episode_lengths),
             'min_length': np.min(all_episode_lengths),
             'max_length': np.max(all_episode_lengths),
+            'forced_resets': total_forced_resets,
         }
 
     # ------------------------------------------------------------------
