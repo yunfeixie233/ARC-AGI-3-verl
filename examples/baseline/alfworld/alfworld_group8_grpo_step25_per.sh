@@ -9,8 +9,18 @@ source .env
 set +a
 ENGINE=${1:-vllm}
 SCRIPT_NAME=$(basename "$0" .sh)
-TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-EXP_NAME="${SCRIPT_NAME}_${TIMESTAMP}"
+PROJECT_NAME="verl_agent_alfworld"
+CKPT_DIR="./checkpoints/${PROJECT_NAME}"
+
+EXISTING_CKPT=$(ls -td ${CKPT_DIR}/${SCRIPT_NAME}_* 2>/dev/null | head -1)
+if [ -n "$EXISTING_CKPT" ]; then
+    EXP_NAME=$(basename "$EXISTING_CKPT")
+    echo "Resuming from existing checkpoint: $EXISTING_CKPT"
+else
+    TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+    EXP_NAME="${SCRIPT_NAME}_${TIMESTAMP}"
+    echo "Starting new experiment: $EXP_NAME"
+fi
 
 LOG_DIR="./logs"
 mkdir -p $LOG_DIR
@@ -84,7 +94,9 @@ python3 -m verl.trainer.main_ppo \
     algorithm.use_kl_in_reward=False \
     env.env_name=alfworld/AlfredTWEnv \
     env.seed=0 \
-    env.max_steps=25 \
+    env.max_steps=null \
+    env.max_steps_per_training=25 \
+    env.max_steps_per_env=50 \
     env.val_max_steps=50 \
     +env.enable_persistence=True \
     env.rollout.n=$group_size \
@@ -95,7 +107,9 @@ python3 -m verl.trainer.main_ppo \
     trainer.experiment_name=$EXP_NAME \
     trainer.n_gpus_per_node=2 \
     trainer.nnodes=1 \
-    trainer.save_freq=-1 \
+    trainer.save_freq=10 \
+    trainer.max_actor_ckpt_to_keep=2 \
+    trainer.max_critic_ckpt_to_keep=2 \
     trainer.test_freq=10 \
     trainer.total_epochs=300 \
     trainer.val_before_train=True $@

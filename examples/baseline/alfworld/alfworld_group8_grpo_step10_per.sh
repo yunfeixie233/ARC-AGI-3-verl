@@ -85,7 +85,9 @@ python3 -m verl.trainer.main_ppo \
     algorithm.use_kl_in_reward=False \
     env.env_name=alfworld/AlfredTWEnv \
     env.seed=0 \
-    env.max_steps=10 \
+    env.max_steps=null \
+    env.max_steps_per_training=10 \
+    env.max_steps_per_env=50 \
     env.val_max_steps=50 \
     +env.enable_persistence=True \
     env.rollout.n=$group_size \
@@ -96,7 +98,9 @@ python3 -m verl.trainer.main_ppo \
     trainer.experiment_name=$EXP_NAME \
     trainer.n_gpus_per_node=2 \
     trainer.nnodes=1 \
-    trainer.save_freq=-1 \
+    trainer.save_freq=10 \
+    trainer.max_actor_ckpt_to_keep=2 \
+    trainer.max_critic_ckpt_to_keep=2 \
     trainer.test_freq=25 \
     trainer.total_epochs=750 \
     trainer.val_before_train=True $@

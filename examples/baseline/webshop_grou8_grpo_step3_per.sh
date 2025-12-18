@@ -10,8 +10,18 @@ source .env
 set +a
 ENGINE=${1:-vllm}
 SCRIPT_NAME=$(basename "$0" .sh)
-TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-EXP_NAME="${SCRIPT_NAME}_${TIMESTAMP}"
+PROJECT_NAME="verl_agent_webshop"
+CKPT_DIR="./checkpoints/${PROJECT_NAME}"
+
+EXISTING_CKPT=$(ls -td ${CKPT_DIR}/${SCRIPT_NAME}_* 2>/dev/null | head -1)
+if [ -n "$EXISTING_CKPT" ]; then
+    EXP_NAME=$(basename "$EXISTING_CKPT")
+    echo "Resuming from existing checkpoint: $EXISTING_CKPT"
+else
+    TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+    EXP_NAME="${SCRIPT_NAME}_${TIMESTAMP}"
+    echo "Starting new experiment: $EXP_NAME"
+fi
 
 LOG_DIR="./logs"
 mkdir -p $LOG_DIR
