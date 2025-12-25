@@ -68,6 +68,11 @@ class AlfworldWorker:
         self.env.seed(seed)
         print(f"[DEBUG] AlfworldWorker.__init__(): Initialization completed successfully")
         
+        # Store config and base_env for load_and_reset synchronization
+        self.config = config
+        self.base_env = base_env
+        self.seed = seed
+        
         # Persistence support
         self.persistence_enabled = env_kwargs.pop('persistence_enabled', False)
         self.first_reset_done = False
@@ -172,6 +177,71 @@ class AlfworldWorker:
 
         infos['observation_text'] = obs
         infos['did_reset'] = [True]
+        return obs, infos
+    
+    def load_and_reset(self, gamefile: str):
+        """Load a specific game file and reset. Used for synchronization.
+        
+        Creates a new gym environment registered with only the specified game file,
+        replacing the current environment.
+        """
+        import textworld
+        import textworld.gym
+        from agent_system.environments.env_package.alfworld.alfworld.agents.environment.alfred_tw_env import (
+            AlfredDemangler, AlfredInfos
+        )
+        
+        # Close old environment if it exists
+        if self.env is not None:
+            self.env.close()
+        
+        # Create wrappers for the new environment
+        domain_randomization = self.config["env"]["domain_randomization"]
+        alfred_demangler = AlfredDemangler(shuffle=domain_randomization)
+        wrappers = [alfred_demangler, AlfredInfos]
+        
+        # Register a new Gym environment with only the specific game file
+        request_infos = textworld.EnvInfos(won=True, admissible_commands=True, extras=["gamefile"])
+        training_method = self.config["general"]["training_method"]
+        
+        if training_method == "dqn":
+            max_nb_steps_per_episode = self.config["rl"]["training"]["max_nb_steps_per_episode"]
+        elif training_method == "dagger":
+            max_nb_steps_per_episode = self.config["dagger"]["training"]["max_nb_steps_per_episode"]
+        else:
+            max_nb_steps_per_episode = 100  # Default fallback
+        
+        env_id = textworld.gym.register_games(
+            [gamefile],  # Single game file
+            request_infos,
+            batch_size=1,
+            asynchronous=True,
+            max_episode_steps=max_nb_steps_per_episode,
+            wrappers=wrappers
+        )
+        
+        # Create the new environment
+        self.env = textworld.gym.make(env_id)
+        self.env.seed(self.seed)
+        
+        # Reset the new environment
+        obs, infos = self.env.reset()
+        
+        self.first_reset_done = True
+        self.completed = False
+        self.episode_step_count = 0
+        self.last_text_obs = obs[0]
+        
+        info_flat = {}
+        for k, v in infos.items():
+            info_flat[k] = v[0] if hasattr(v, '__getitem__') else v
+        info_flat['observation_text'] = obs[0]
+        info_flat['extra.gamefile'] = gamefile
+        self.last_info = info_flat
+        
+        infos['observation_text'] = obs
+        infos['did_reset'] = [True]
+        infos['extra.gamefile'] = [gamefile]
         return obs, infos
     
     def get_episode_statistics(self, clear=True):
@@ -334,6 +404,34 @@ class AlfworldEnvs(gym.Env):
         You could also design it to fetch after each step or another method.
         """
         return self.prev_admissible_commands
+
+    def reset_single_env(self, env_id: int, gamefile: str = None):
+        """Reset a specific worker, optionally loading a specific game file."""
+        if gamefile is not None:
+            future = self.workers[env_id].load_and_reset.remote(gamefile)
+        else:
+            future = self.workers[env_id].reset.remote(skip_reset=False)
+        
+        obs, info = ray.get(future)
+        
+        for k in info.keys():
+            info[k] = info[k][0]
+        self.prev_admissible_commands[env_id] = info['admissible_commands']
+        
+        return obs[0], info
+
+    def step_single_env(self, env_id: int, action: str):
+        """Step a specific worker."""
+        future = self.workers[env_id].step.remote(action)
+        obs, scores, dones, info = ray.get(future)
+        
+        for k in info.keys():
+            info[k] = info[k][0]
+        self.prev_admissible_commands[env_id] = info['admissible_commands']
+        
+        reward = compute_reward(info, self.multi_modal)
+        
+        return obs[0], reward, dones[0], info
 
     def close(self):
         """

@@ -190,11 +190,28 @@ class TaskRunner:
             if not config.env.get('enable_persistence', False):
                 raise ValueError("enable_sync=True requires enable_persistence=True")
             
-            from agent_system.environments.synchronizer import EnvironmentSynchronizer
+            from agent_system.environments.synchronizer import create_synchronizer
             num_train_envs = config.data.train_batch_size * config.env.rollout.n
-            synchronizer = EnvironmentSynchronizer(num_envs=num_train_envs, config=config)
+            
+            # Determine group_size based on environment
+            env_name = config.env.env_name if hasattr(config.env, 'env_name') else ''
+            if 'alfworld' in env_name.lower():
+                group_size = config.env.rollout.n
+            else:
+                group_size = 1
+            
+            synchronizer = create_synchronizer(
+                env_name=env_name,
+                num_envs=num_train_envs,
+                config=config,
+                group_size=group_size
+            )
             envs.synchronizer = synchronizer
+            
             print(f"Environment synchronization enabled for {num_train_envs} training environments")
+            print(f"  Synchronizer type: {type(synchronizer).__name__}")
+            if group_size > 1:
+                print(f"  Group-level sync with group_size={group_size}, num_groups={num_train_envs // group_size}")
 
         from verl.utils.dataset.rl_dataset import collate_fn
 

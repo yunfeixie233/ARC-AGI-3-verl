@@ -1022,24 +1022,26 @@ class RayPPOTrainer:
         
         self.envs.current_training_step = self.global_steps
         
-        sync_mapping = self.envs.synchronizer.evaluate_sync_policy(
-            sync_score_gap=self.config.env.get('sync_score_gap', 2),
-            sync_strategy=self.config.env.get('sync_strategy', 'random')
-        )
+        # Build kwargs based on synchronizer type
+        from agent_system.environments.synchronizer import ARCSynchronizer, ALFWorldSynchronizer
+        
+        if isinstance(self.envs.synchronizer, ALFWorldSynchronizer):
+            sync_mapping = self.envs.synchronizer.evaluate_sync_policy(
+                sync_strategy=self.config.env.get('sync_strategy', 'random')
+            )
+        else:
+            # ARC or default
+            sync_mapping = self.envs.synchronizer.evaluate_sync_policy(
+                sync_score_gap=self.config.env.get('sync_score_gap', 2),
+                sync_strategy=self.config.env.get('sync_strategy', 'random')
+            )
         
         if len(sync_mapping) == 0:
             return
         
         logger.warning(
             f"[SYNC_TRIGGER] training_step={self.global_steps}, "
-            f"sync_mapping={sync_mapping}, "
-            f"current_scores={self.envs.synchronizer._current_scores}"
-        )
-        
-        import logging
-        logging.info(
-            f"Synchronizing {len(sync_mapping)} environments at step {self.global_steps}. "
-            f"Mapping: {sync_mapping}"
+            f"sync_mapping={sync_mapping}, num_synced={len(sync_mapping)}"
         )
         
         self.envs.synchronizer.execute_sync(

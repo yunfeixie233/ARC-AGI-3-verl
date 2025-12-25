@@ -147,6 +147,15 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
         self.persistence_enabled = self.config.env.get('enable_persistence', False)
         self.first_reset_done = False
         self.tasks = []
+        
+        # Action history tracking for state diversity
+        self.current_action_histories = []  # List[List[str]] - one list per environment
+        self.current_obs = []               # List[str] - current text observations
+        self.completed_flags = []           # List[bool] - track which envs are done
+        
+        # Synchronization support
+        self.synchronizer = None            # Set by trainer if sync enabled
+        self.current_training_step = 0      # Set by trainer during sync
     
     def reset(self, kwargs):
         print("[DEBUG] AlfWorldEnvironmentManager.reset(): Starting")
@@ -162,14 +171,37 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
             self.memory.reset(batch_size=len(text_obs))
             self.tasks = []
             self.extract_task(text_obs)
+            
+            # Initialize action histories and completed flags
+            self.current_action_histories = [[] for _ in range(len(text_obs))]
+            self.completed_flags = [False for _ in range(len(text_obs))]
+            
+            # Initialize synchronizer with initial observations
+            if self.synchronizer is not None:
+                for i in range(len(text_obs)):
+                    self.synchronizer.update_observation(i, text_obs[i])
+                    self.synchronizer.update_completed(i, False)
+                    self.synchronizer.clear_action_sequence(i)
         else:
             # Mixed: update tasks for environments that actually reset
             for i, info in enumerate(infos):
                 if 'did_reset' in info and info['did_reset']:
                     self.tasks[i] = self._extract_single_task(text_obs[i])
                     self.memory.clear_single_env(i)
+                    # Clear action history and reset completed flag
+                    self.current_action_histories[i] = []
+                    self.completed_flags[i] = False
+                    # Update gamefile for the reset environment
+                    if 'extra.gamefile' in info and info['extra.gamefile'] is not None:
+                        self.gamefile[i] = info['extra.gamefile']
+                    # Update synchronizer for reset environment
+                    if self.synchronizer is not None:
+                        self.synchronizer.update_observation(i, text_obs[i])
+                        self.synchronizer.update_completed(i, False)
+                        self.synchronizer.clear_action_sequence(i)
         
         self.pre_text_obs = text_obs
+        self.current_obs = text_obs
         
         if skip_reset:
             full_text_obs = self._build_text_obs_mixed(text_obs, self.envs.get_admissible_commands, infos)
@@ -183,8 +215,30 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
     def step(self, text_actions: List[str]):
         actions, valids = self.projection_f(text_actions, self.envs.get_admissible_commands)
         text_obs, image_obs, rewards, dones, infos = self.envs.step(actions)
+        
+        # Update action histories
+        for i, action in enumerate(actions):
+            self.current_action_histories[i].append(action)
+        
         self.memory.store({'text_obs': self.pre_text_obs, 'action': actions})
         self.pre_text_obs = text_obs
+        self.current_obs = text_obs
+
+        # Record to synchronizer if enabled
+        if self.synchronizer is not None:
+            for i in range(len(actions)):
+                self.synchronizer.record_action_simple(
+                    env_id=i,
+                    action=actions[i],
+                    observation=text_obs[i],
+                    step_idx=len(self.current_action_histories[i]) - 1,
+                    training_step=self.current_training_step
+                )
+                self.synchronizer.update_observation(i, text_obs[i])
+            
+            for i, done in enumerate(dones):
+                if done:
+                    self.synchronizer.update_completed(i, True)
 
         full_text_obs = self.build_text_obs(text_obs, self.envs.get_admissible_commands)
         if 'extra.gamefile' not in infos[0] or infos[0]['extra.gamefile'] is None:
@@ -194,11 +248,18 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
         for i, info in enumerate(infos):
             info['is_action_valid'] = to_numpy(valids[i])
         
-        # Clear memory for completed environments in persistence mode
+        # Mark completed environments for state diversity exclusion (both modes)
+        for i, done in enumerate(dones):
+            if done:
+                self.completed_flags[i] = True
+        
+        # Clear memory and action history in persistence mode only
+        # (in non-persistence mode, everything is reset on next reset() call anyway)
         if self.persistence_enabled:
             for i, done in enumerate(dones):
                 if done:
                     self.memory.clear_single_env(i)
+                    self.current_action_histories[i] = []
 
         next_observations = {'text': full_text_obs, 'image': image_obs, 'anchor': text_obs}
         rewards = to_numpy(rewards)
@@ -206,11 +267,128 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
 
         return next_observations, rewards, dones, infos
 
+    def get_state_representations(self, mode="action_history"):
+        """
+        Get hashable state representations for non-completed environments.
+        
+        Args:
+            mode: "action_history" (default) or "observation"
+                - action_history: State is (gamefile, action_history_tuple)
+                - observation: State is (gamefile, observation_text)
+        
+        Completed environments (done=True) are excluded from diversity calculation.
+        
+        Returns:
+            List[Tuple]: One tuple per active environment
+        """
+        # Guard: Return empty if not initialized
+        if not self.current_obs or not self.current_action_histories:
+            return []
+        
+        states = []
+        for i in range(len(self.current_obs)):
+            # Skip completed environments
+            if self.completed_flags and i < len(self.completed_flags) and self.completed_flags[i]:
+                continue
+            
+            # Get task identifier
+            if (hasattr(self, 'gamefile') and 
+                self.gamefile and 
+                i < len(self.gamefile) and 
+                self.gamefile[i] is not None):
+                task = self.gamefile[i]
+            else:
+                task = "task_{}".format(i)
+            
+            if mode == "observation":
+                # Use observation text as state
+                obs_text = self.current_obs[i] if i < len(self.current_obs) else ""
+                states.append((task, obs_text))
+            else:
+                # Default: use action history as state
+                action_history = tuple(self.current_action_histories[i])
+                states.append((task, action_history))
+        
+        return states
+
     def get_episode_statistics(self, clear=True):
         """Get episode statistics from underlying environments (if supported)."""
         if hasattr(self.envs, 'get_episode_statistics'):
             return self.envs.get_episode_statistics(clear=clear)
         return None
+    
+    def reset_single_env(self, env_id: int, gamefile: str = None):
+        """Reset a single environment (for synchronization)."""
+        obs, info = self.envs.reset_single_env(env_id, gamefile=gamefile)
+        
+        self.current_obs[env_id] = obs
+        self.current_action_histories[env_id] = []
+        self.completed_flags[env_id] = False
+        self.tasks[env_id] = self._extract_single_task(obs)
+        self.pre_text_obs[env_id] = obs
+        
+        if 'extra.gamefile' in info:
+            self.gamefile[env_id] = info['extra.gamefile']
+        
+        if self.synchronizer is not None:
+            self.synchronizer.update_observation(env_id, obs)
+            self.synchronizer.update_completed(env_id, False)
+            self.synchronizer.clear_action_sequence(env_id)
+        
+        return obs, info
+    
+    def step_single_env_with_memory(self, env_id: int, action: str, record_to_synchronizer: bool = True):
+        """Execute action on single env and record to memory."""
+        obs, reward, done, info = self.envs.step_single_env(env_id, action)
+        
+        self.memory.store_single(env_id, {
+            'text_obs': self.pre_text_obs[env_id],
+            'action': action
+        })
+        
+        self.pre_text_obs[env_id] = obs
+        self.current_obs[env_id] = obs
+        self.current_action_histories[env_id].append(action)
+        
+        if record_to_synchronizer and self.synchronizer is not None:
+            self.synchronizer.record_action_simple(
+                env_id=env_id,
+                action=action,
+                observation=obs,
+                step_idx=len(self.current_action_histories[env_id]) - 1,
+                training_step=self.current_training_step
+            )
+            self.synchronizer.update_observation(env_id, obs)
+        
+        if done:
+            self.completed_flags[env_id] = True
+            self.memory.clear_single_env(env_id)
+            self.current_action_histories[env_id] = []
+            if self.synchronizer is not None:
+                self.synchronizer.update_completed(env_id, True)
+        
+        return obs, reward, done, info
+    
+    def replay_actions_on_env(self, env_id: int, action_sequence) -> str:
+        """Replay action sequence on environment."""
+        for record in action_sequence:
+            obs, reward, done, info = self.step_single_env_with_memory(
+                env_id=env_id,
+                action=record.text_action,
+                record_to_synchronizer=False
+            )
+            if done:
+                break
+        
+        return self.current_obs[env_id]
+    
+    def copy_env_state(self, source_env_id: int, target_env_id: int):
+        """Copy memory and state from source to target."""
+        self.memory.copy_memory(source_env_id, target_env_id)
+        self.current_action_histories[target_env_id] = list(self.current_action_histories[source_env_id])
+        self.current_obs[target_env_id] = self.current_obs[source_env_id]
+        self.pre_text_obs[target_env_id] = self.pre_text_obs[source_env_id]
+        self.completed_flags[target_env_id] = self.completed_flags[source_env_id]
     
     def _extract_single_task(self, single_obs: str) -> str:
         task_start = single_obs.find('Your task is to: ')

@@ -476,33 +476,43 @@ class TrajectoryCollector:
         
         return tuple(tuple(row) for row in grid_list)
 
-    def _compute_state_diversity(self, envs: EnvironmentManagerBase) -> Tuple[int, Dict[str, int]]:
+    def _compute_state_diversity(self, envs: EnvironmentManagerBase, mode: str = "action_history") -> Tuple[int, Dict[str, int]]:
         """
         Compute state diversity across all environments at the current step.
         
-        Compares the final game state (grid) across all n environments and counts
-        the occurrences of k different unique states.
+        Supports:
+        - ALFWorld: Uses get_state_representations() for (gamefile, action_history) or (gamefile, observation) tuples
+        - ARC-AGI: Uses current_obs grids converted to hashable tuples
         
         Args:
             envs: Environment manager containing current observations
+            mode: "action_history" (default) or "observation" - only applies to ALFWorld
             
         Returns:
             Tuple of (k, frequency_dict) where:
                 - k: Number of unique states
                 - frequency_dict: Dict mapping state_label (e.g., "State_0") to count
         """
-        # Extract grids from current observations
-        grids = []
-        for obs in envs.current_obs:
-            if isinstance(obs, dict) and 'grid' in obs:
-                grid = obs['grid']
-            else:
-                grid = obs
-            grids.append(grid)
+        # Check for ALFWorld-specific method first
+        if hasattr(envs, 'get_state_representations'):
+            hashable_states = envs.get_state_representations(mode=mode)
+            if not hashable_states:
+                return 0, {}
+        elif hasattr(envs, 'current_obs'):
+            # ARC-AGI grid-based approach
+            grids = []
+            for obs in envs.current_obs:
+                if isinstance(obs, dict) and 'grid' in obs:
+                    grid = obs['grid']
+                else:
+                    grid = obs
+                grids.append(grid)
+            hashable_states = [self._grid_to_hashable(g) for g in grids]
+        else:
+            return 0, {}
         
-        # Convert grids to hashable format and count occurrences
-        hashable_grids = [self._grid_to_hashable(g) for g in grids]
-        state_counts = Counter(hashable_grids)
+        # Count occurrences of each unique state
+        state_counts = Counter(hashable_states)
         
         # Number of unique states
         k = len(state_counts)
@@ -510,7 +520,7 @@ class TrajectoryCollector:
         # Create frequency dict with state indices as keys
         # Sort by count (descending) for consistent ordering
         sorted_states = sorted(state_counts.items(), key=lambda x: -x[1])
-        frequency_dict = {f"State_{i}": count for i, (_, count) in enumerate(sorted_states)}
+        frequency_dict = {"State_{}".format(i): count for i, (_, count) in enumerate(sorted_states)}
         
         return k, frequency_dict
 
@@ -518,7 +528,8 @@ class TrajectoryCollector:
         self,
         k: int,
         frequency_dict: Dict[str, int],
-        global_step: int
+        global_step: int,
+        suffix: str = ""
     ):
         """
         Log state diversity metrics to wandb.
@@ -530,12 +541,13 @@ class TrajectoryCollector:
             k: Number of unique states
             frequency_dict: Dict mapping state_label to count
             global_step: Current training step
+            suffix: Optional suffix for metric names (e.g., "_by_obs", "_by_action")
         """
         import wandb
         
         # Check if wandb is initialized
         if not hasattr(wandb, 'run') or wandb.run is None:
-            logger.warning(f"wandb not initialized, skipping state diversity logging at step {global_step}")
+            logger.warning("wandb not initialized, skipping state diversity logging at step {}".format(global_step))
             return
         
         # Create bar chart data
@@ -547,13 +559,15 @@ class TrajectoryCollector:
             table=table,
             label="state",
             value="count",
-            title=f"State Diversity at Training Step {global_step} (k={k} unique states)"
+            title="State Diversity{} at Step {} (k={})".format(suffix, global_step, k)
         )
         
-        # Log metrics
+        # Log metrics with suffix
+        metric_name = "rollout_stats/num_unique_states{}".format(suffix)
+        chart_name = "state_diversity{}_step_{:04d}".format(suffix, global_step)
         wandb.log({
-            f"state_diversity_step_{global_step:04d}": bar_plot,
-            "rollout_stats/num_unique_states": k
+            chart_name: bar_plot,
+            metric_name: k
         }, step=global_step)
 
     def _prepare_nested_trajectories(self, total_batch_list, total_infos, 
@@ -1292,8 +1306,16 @@ class TrajectoryCollector:
         
         # Compute and log state diversity across all environments
         # This measures how many unique final game states exist across n environments
-        # Only available for ARC-AGI environments that have current_obs attribute
-        if hasattr(envs, 'current_obs'):
+        # Supports ARC-AGI (grid-based) and ALFWorld (action-history-based and observation-based)
+        if hasattr(envs, 'get_state_representations'):
+            # ALFWorld: log both action-history-based and observation-based diversity
+            k_action, freq_action = self._compute_state_diversity(envs, mode="action_history")
+            self._log_state_diversity_to_wandb(k_action, freq_action, global_step, suffix="_by_action")
+            
+            k_obs, freq_obs = self._compute_state_diversity(envs, mode="observation")
+            self._log_state_diversity_to_wandb(k_obs, freq_obs, global_step, suffix="_by_obs")
+        elif hasattr(envs, 'current_obs'):
+            # ARC-AGI: grid-based diversity only
             k, frequency_dict = self._compute_state_diversity(envs)
             self._log_state_diversity_to_wandb(k, frequency_dict, global_step)
         
@@ -1322,16 +1344,19 @@ class TrajectoryCollector:
         success['no_change_frames_total'] = total_no_change_frames
         success['total_frames'] = total_frames
         
-        # Update synchronizer with final scores if enabled
+        # Update synchronizer with final scores if enabled (ARC only)
+        # ALFWorld synchronizer uses observation-based sync, not score-based
         if hasattr(envs, 'synchronizer') and envs.synchronizer is not None:
-            for env_idx in range(batch_size):
-                if len(total_infos[env_idx]) > 0:
-                    final_info = total_infos[env_idx][-1]
-                    envs.synchronizer.update_score(
-                        env_id=env_idx,
-                        score=final_info['score'],
-                        state=final_info['state']
-                    )
+            from agent_system.environments.synchronizer import ARCSynchronizer
+            if isinstance(envs.synchronizer, ARCSynchronizer):
+                for env_idx in range(batch_size):
+                    if len(total_infos[env_idx]) > 0:
+                        final_info = total_infos[env_idx][-1]
+                        envs.synchronizer.update_score(
+                            env_id=env_idx,
+                            score=final_info['score'],
+                            state=final_info['state']
+                        )
         
         # WANDB LOGGING POINT: Always log trajectories immediately after collection
         # - Vanilla mode (filter_groups.enable=False): Logs once per training step
