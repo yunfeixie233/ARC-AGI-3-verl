@@ -184,6 +184,41 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
                     self.synchronizer.clear_action_sequence(i)
         else:
             # Mixed: update tasks for environments that actually reset
+            # GRPO FIX: When any env in a group resets, reset ALL envs in that group
+            # to maintain the invariant that all envs in a group have the same task
+            group_size = self.envs.group_n
+            num_envs = len(text_obs)
+            num_groups = num_envs // group_size
+            
+            # Step 1: Identify groups that need full reset and find source gamefile
+            groups_needing_reset = {}  # group_idx -> (source_env_id, source_gamefile)
+            for i, info in enumerate(infos):
+                if 'did_reset' in info and info['did_reset']:
+                    group_idx = i // group_size
+                    if group_idx not in groups_needing_reset:
+                        # Use first reset env in group as source
+                        source_gamefile = info['extra.gamefile'] if 'extra.gamefile' in info else None
+                        groups_needing_reset[group_idx] = (i, source_gamefile)
+            
+            if groups_needing_reset:
+                print(f"[DEBUG] AlfWorldEnvironmentManager.reset(): Groups needing full reset: {list(groups_needing_reset.keys())}")
+            
+            # Step 2: Reset all other envs in affected groups to the same gamefile
+            for group_idx, (source_env_id, source_gamefile) in groups_needing_reset.items():
+                group_start = group_idx * group_size
+                group_end = group_start + group_size
+                
+                for i in range(group_start, group_end):
+                    if i != source_env_id and source_gamefile is not None:
+                        # This env didn't reset naturally but needs to reset to match group
+                        print(f"[DEBUG] AlfWorldEnvironmentManager.reset(): Force resetting env {i} to match group {group_idx} (source={source_env_id})")
+                        new_obs, new_info = self.envs.reset_single_env(i, gamefile=source_gamefile)
+                        text_obs[i] = new_obs
+                        infos[i] = new_info
+                        infos[i]['did_reset'] = True
+                        infos[i]['group_force_reset'] = True  # Mark as force-reset for debugging
+            
+            # Step 3: Process all envs that did reset (natural or forced)
             for i, info in enumerate(infos):
                 if 'did_reset' in info and info['did_reset']:
                     self.tasks[i] = self._extract_single_task(text_obs[i])

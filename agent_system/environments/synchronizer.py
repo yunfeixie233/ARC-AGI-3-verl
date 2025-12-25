@@ -469,10 +469,33 @@ class ALFWorldSynchronizer(EnvironmentSynchronizerBase):
             group_start = group_idx * self.group_size
             group_envs = list(range(group_start, group_start + self.group_size))
             
-            # Filter out completed environments
-            active_envs = [eid for eid in group_envs if not self._completed_flags[eid]]
+            # CRITICAL: Skip ENTIRE group if ANY environment is completed.
+            # Reason: When any env completes, the next reset() will reset ALL envs
+            # in the group (GRPO requirement). Any sync work done here would be
+            # immediately undone by that group reset.
+            completed_in_group = [eid for eid in group_envs if self._completed_flags[eid]]
+            if completed_in_group:
+                logger.warning(
+                    f"[SYNC_POLICY] Skipping group {group_idx}: envs {completed_in_group} "
+                    f"completed - group will reset next step"
+                )
+                continue
+            
+            # All envs in group are active (no completions)
+            active_envs = group_envs
             
             if len(active_envs) <= 1:
+                continue
+            
+            # Safety check: Skip groups where any env has empty action sequence
+            # This indicates the group just reset (all envs reset together for GRPO)
+            # and sync is not needed since all envs already have same state
+            envs_with_empty_actions = [eid for eid in active_envs if len(self._action_sequences[eid]) == 0]
+            if envs_with_empty_actions:
+                logger.warning(
+                    f"[SYNC_POLICY] Skipping group {group_idx}: envs {envs_with_empty_actions} "
+                    f"have empty action sequences (just reset)"
+                )
                 continue
             
             group_obs = {env_id: self._current_observations[env_id] for env_id in active_envs}

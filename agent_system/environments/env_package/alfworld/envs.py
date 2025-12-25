@@ -95,6 +95,22 @@ class AlfworldWorker:
     
     def step(self, action):
         """Execute a step in the environment"""
+        # In persistence mode, a completed environment must not be stepped again.
+        # The rollout loop continues calling step() for all envs; we keep the env
+        # stable and return the last cached observation/info with done=True.
+        if self.persistence_enabled and self.completed:
+            obs = [self.last_text_obs]
+            info_flat = dict(self.last_info or {})
+            info_flat['observation_text'] = obs[0]
+            info_flat['forced_reset'] = False
+            infos = {}
+            for k in list(info_flat.keys()):
+                infos[k] = [info_flat[k]]
+            dones = [True]
+            scores = [0]
+            infos['observation_text'] = obs
+            return obs, scores, dones, infos
+
         actions = [action] 
         
         obs, scores, dones, infos = self.env.step(actions)
