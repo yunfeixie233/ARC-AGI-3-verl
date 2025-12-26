@@ -506,7 +506,9 @@ class ALFWorldSynchronizer(EnvironmentSynchronizerBase):
                 obs_counts = Counter(group_obs.values())
                 majority_obs, _ = obs_counts.most_common(1)[0]
                 source_candidates = [eid for eid, obs in group_obs.items() if obs == majority_obs]
-                source_id = source_candidates[0]
+                # Pick randomly among candidates with the same (most common) observation
+                # to avoid deterministic bias when there are ties
+                source_id = random.choice(source_candidates)
             else:
                 raise ValueError(f"Unknown sync_strategy for ALFWorld: '{sync_strategy}'")
             
