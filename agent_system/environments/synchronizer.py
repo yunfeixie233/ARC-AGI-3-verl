@@ -572,6 +572,146 @@ class ALFWorldSynchronizer(EnvironmentSynchronizerBase):
             f"[SYNC_SINGLE] ALFWorld completed sync target={target_env_id} "
             f"from source={source_env_id}, actions_replayed={len(source_sequence)}"
         )
+    
+    def _synchronize_envs_parallel(
+        self,
+        target_env_ids,
+        source_env_id: int,
+        env_manager,
+        training_step: int
+    ):
+        """
+        Synchronize multiple target environments to one source in parallel.
+        
+        Args:
+            target_env_ids: List of target environment indices
+            source_env_id: Source environment index
+            env_manager: Environment manager instance
+            training_step: Current training step
+        """
+        source_sequence = copy.deepcopy(self._action_sequences[source_env_id])
+        expected_gamefile = env_manager.gamefile[source_env_id]
+        
+        logger.info(
+            f"[SYNC_PARALLEL] ALFWorld parallel sync: {len(target_env_ids)} targets "
+            f"to source {source_env_id}, gamefile={expected_gamefile}, actions={len(source_sequence)}"
+        )
+        
+        # Phase 1: Parallel reset
+        env_manager.reset_envs_parallel(target_env_ids, gamefile=expected_gamefile)
+        
+        for target_id in target_env_ids:
+            env_manager.memory.clear_single_env(target_id)
+        
+        # Phase 2: Parallel action replay
+        if len(source_sequence) > 0:
+            env_manager.replay_actions_parallel(target_env_ids, source_sequence)
+        
+        # Phase 3: Copy state and update synchronizer state
+        for target_id in target_env_ids:
+            env_manager.memory.clear_single_env(target_id)
+            env_manager.copy_env_state(source_env_id, target_id)
+            
+            # Verify memory
+            memory_identical = env_manager.memory.verify_memory_identical(source_env_id, target_id)
+            assert memory_identical, (
+                f"Memory verification failed: "
+                f"env {target_id} memory is not identical to env {source_env_id}"
+            )
+            
+            # Update synchronizer state
+            self._current_observations[target_id] = self._current_observations[source_env_id]
+            self._completed_flags[target_id] = False
+            self._action_sequences[target_id] = copy.deepcopy(source_sequence)
+            
+            # Verify action sequences
+            if len(source_sequence) > 0:
+                self._verify_action_sequences_match(source_env_id, target_id)
+        
+        logger.warning(
+            f"[SYNC_PARALLEL] ALFWorld completed parallel sync: {len(target_env_ids)} targets "
+            f"synced to source {source_env_id}, actions_replayed={len(source_sequence)}"
+        )
+    
+    def execute_sync(
+        self,
+        sync_mapping,
+        env_manager,
+        training_step: int
+    ):
+        """
+        Execute synchronization for all mapped environments.
+        
+        Uses parallel sync if env.sync_parallel is True, otherwise sequential.
+        """
+        if len(sync_mapping) == 0:
+            return
+        
+        start_time = time.time()
+        
+        # Check if parallel sync is enabled
+        sync_parallel = False
+        if hasattr(self.config, 'env'):
+            if hasattr(self.config.env, 'sync_parallel'):
+                sync_parallel = self.config.env.sync_parallel
+        
+        if sync_parallel:
+            logger.info(f"Starting PARALLEL synchronization of {len(sync_mapping)} environments")
+            logger.warning(
+                f"[SYNC_EXECUTE] Begin PARALLEL sync at training_step={training_step}, "
+                f"mapping={sync_mapping}"
+            )
+            
+            # Group targets by source
+            source_to_targets = {}
+            for target_id, source_id in sync_mapping.items():
+                if source_id not in source_to_targets:
+                    source_to_targets[source_id] = []
+                source_to_targets[source_id].append(target_id)
+            
+            # Sync each source's targets in parallel
+            for source_id, target_ids in source_to_targets.items():
+                self._synchronize_envs_parallel(
+                    target_env_ids=target_ids,
+                    source_env_id=source_id,
+                    env_manager=env_manager,
+                    training_step=training_step
+                )
+            
+            total_time = time.time() - start_time
+            logger.info(f"PARALLEL sync complete: {len(sync_mapping)} environments in {total_time:.1f}s")
+            logger.warning(
+                f"[SYNC_EXECUTE] Completed PARALLEL sync batch size={len(sync_mapping)}, "
+                f"duration={total_time:.2f}s"
+            )
+        else:
+            # Use sequential sync (base class behavior)
+            logger.info(f"Starting SEQUENTIAL synchronization of {len(sync_mapping)} environments")
+            logger.warning(
+                f"[SYNC_EXECUTE] Begin sync at training_step={training_step}, "
+                f"mapping={sync_mapping}"
+            )
+            
+            for i, (target_id, source_id) in enumerate(sync_mapping.items()):
+                env_start_time = time.time()
+                logger.info(f"[{i+1}/{len(sync_mapping)}] Syncing env {target_id} to env {source_id}")
+                
+                self._synchronize_single_env(
+                    target_env_id=target_id,
+                    source_env_id=source_id,
+                    env_manager=env_manager,
+                    training_step=training_step
+                )
+                
+                env_elapsed = time.time() - env_start_time
+                logger.info(f"[{i+1}/{len(sync_mapping)}] Completed sync for env {target_id} in {env_elapsed:.1f}s")
+            
+            total_time = time.time() - start_time
+            logger.info(f"Synchronization complete: {len(sync_mapping)} environments in {total_time:.1f}s")
+            logger.warning(
+                f"[SYNC_EXECUTE] Completed sync batch size={len(sync_mapping)}, "
+                f"duration={total_time:.2f}s"
+            )
 
 
 def create_synchronizer(env_name: str, num_envs: int, config, group_size: int = 1):

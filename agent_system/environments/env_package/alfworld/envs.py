@@ -449,6 +449,68 @@ class AlfworldEnvs(gym.Env):
         
         return obs[0], reward, dones[0], info
 
+    def reset_envs_batch(self, env_ids, gamefiles=None):
+        """
+        Reset multiple specific environments in parallel.
+        
+        Args:
+            env_ids: List of environment indices to reset
+            gamefiles: Optional list of gamefiles (one per env_id, or None to use default reset)
+        
+        Returns:
+            Dict[int, Tuple[str, dict]]: Mapping from env_id to (obs, info)
+        """
+        futures = []
+        for i, env_id in enumerate(env_ids):
+            gf = gamefiles[i] if gamefiles else None
+            if gf is not None:
+                future = self.workers[env_id].load_and_reset.remote(gf)
+            else:
+                future = self.workers[env_id].reset.remote(skip_reset=False)
+            futures.append((env_id, future))
+        
+        ray_futures = [f for _, f in futures]
+        results = ray.get(ray_futures)
+        
+        result_dict = {}
+        for idx, (env_id, _) in enumerate(futures):
+            obs, info = results[idx]
+            for k in info.keys():
+                info[k] = info[k][0]
+            self.prev_admissible_commands[env_id] = info['admissible_commands']
+            result_dict[env_id] = (obs[0], info)
+        
+        return result_dict
+
+    def step_envs_batch(self, env_actions):
+        """
+        Step multiple specific environments in parallel.
+        
+        Args:
+            env_actions: Dict mapping env_id to action string
+        
+        Returns:
+            Dict[int, Tuple[str, float, bool, dict]]: Mapping from env_id to (obs, reward, done, info)
+        """
+        futures = []
+        for env_id, action in env_actions.items():
+            future = self.workers[env_id].step.remote(action)
+            futures.append((env_id, future))
+        
+        ray_futures = [f for _, f in futures]
+        results = ray.get(ray_futures)
+        
+        result_dict = {}
+        for idx, (env_id, _) in enumerate(futures):
+            obs, scores, dones, info = results[idx]
+            for k in info.keys():
+                info[k] = info[k][0]
+            self.prev_admissible_commands[env_id] = info['admissible_commands']
+            reward = compute_reward(info, self.multi_modal)
+            result_dict[env_id] = (obs[0], reward, dones[0], info)
+        
+        return result_dict
+
     def close(self):
         """
         Close all workers

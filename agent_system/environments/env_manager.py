@@ -425,6 +425,67 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
         self.pre_text_obs[target_env_id] = self.pre_text_obs[source_env_id]
         self.completed_flags[target_env_id] = self.completed_flags[source_env_id]
     
+    def reset_envs_parallel(self, env_ids, gamefile=None):
+        """
+        Reset multiple environments to same gamefile in parallel.
+        
+        Used during sync - synchronizer state is updated separately in _synchronize_envs_parallel.
+        
+        Args:
+            env_ids: List of environment indices to reset
+            gamefile: Optional gamefile to load (same for all envs)
+        """
+        gamefiles = [gamefile] * len(env_ids) if gamefile else None
+        results = self.envs.reset_envs_batch(env_ids, gamefiles)
+        
+        for env_id, (obs, info) in results.items():
+            self.current_obs[env_id] = obs
+            self.current_action_histories[env_id] = []
+            self.completed_flags[env_id] = False
+            self.tasks[env_id] = self._extract_single_task(obs)
+            self.pre_text_obs[env_id] = obs
+            
+            if 'extra.gamefile' in info:
+                self.gamefile[env_id] = info['extra.gamefile']
+    
+    def replay_actions_parallel(self, env_ids, action_sequence):
+        """
+        Replay action sequence on multiple environments in parallel.
+        
+        Each environment replays the same action sequence.
+        Actions within each env are sequential, but across envs they are parallel.
+        
+        Args:
+            env_ids: List of environment indices
+            action_sequence: Action sequence to replay (list of ActionRecord objects)
+        """
+        active_env_ids = set(env_ids)
+        
+        for record in action_sequence:
+            if not active_env_ids:
+                break
+            
+            env_actions = {env_id: record.text_action for env_id in active_env_ids}
+            
+            results = self.envs.step_envs_batch(env_actions)
+            
+            newly_done = []
+            for env_id, (obs, reward, done, info) in results.items():
+                self.memory.store_single(env_id, {
+                    'text_obs': self.pre_text_obs[env_id],
+                    'action': record.text_action
+                })
+                self.pre_text_obs[env_id] = obs
+                self.current_obs[env_id] = obs
+                self.current_action_histories[env_id].append(record.text_action)
+                
+                if done:
+                    self.completed_flags[env_id] = True
+                    newly_done.append(env_id)
+            
+            for env_id in newly_done:
+                active_env_ids.discard(env_id)
+    
     def _extract_single_task(self, single_obs: str) -> str:
         task_start = single_obs.find('Your task is to: ')
         if task_start != -1:

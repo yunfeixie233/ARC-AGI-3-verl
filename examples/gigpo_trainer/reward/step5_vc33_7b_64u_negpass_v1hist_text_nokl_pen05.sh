@@ -11,7 +11,7 @@ ENGINE=${1:-vllm}
 SCRIPT_NAME=$(basename "$0" .sh)
 export VLLM_ATTENTION_BACKEND=XFORMERS
 
-num_cpus_per_env_worker=0.1 # The CPU resource allocated for each environment worker. If you want to use less CPU resources, you can decrease this value.
+num_cpus_per_env_worker=0. # The CPU resource allocated for each environment worker. If you want to use less CPU resources, you can decrease this value.
 
 # 32 parallel environments, 10 steps per rollout
 # With group_size=1: 32 tasks x 1 repetition = 32 parallel environments
