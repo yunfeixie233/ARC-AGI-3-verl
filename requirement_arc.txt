@@ -68,7 +68,7 @@ langchain-core==0.3.74
     #   langgraph
     #   langgraph-checkpoint
     #   langgraph-prebuilt
-langchain-openai==0.3.23
+langchain-openai==0.3.35
     # via langchain
 langchain-text-splitters==0.3.9
     # via langchain
