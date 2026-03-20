@@ -149,7 +149,7 @@ requests==2.32.5
     #   wandb
 requests-toolbelt==1.0.0
     # via langsmith
-rich==14.1.0
+rich==14.3.3
     # via smolagents
 sentry-sdk==2.35.0
     # via wandb
