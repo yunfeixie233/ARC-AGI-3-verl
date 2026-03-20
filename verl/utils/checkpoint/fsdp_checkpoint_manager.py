@@ -63,7 +63,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             assert "tokenizer" in kwargs, "tokenizer or processor must be provided"
             warnings.warn("`tokenizer` is deprecated. use `processing_class` instead.", DeprecationWarning, stacklevel=2)
             processing_class = kwargs.pop("tokenizer")
-        assert "model" in checkpoint_contents and "optimizer" in checkpoint_contents and "extra" in checkpoint_contents, f"FSDPCheckpointManager must include ['model', 'optimizer', 'extra'], got {checkpoint_contents}"
+        # Allow hf_model only mode - skip assertion if only saving HuggingFace format
+        if checkpoint_contents != ["hf_model"]:
+            assert "model" in checkpoint_contents and "optimizer" in checkpoint_contents and "extra" in checkpoint_contents, f"FSDPCheckpointManager must include ['model', 'optimizer', 'extra'], got {checkpoint_contents}"
 
         super().__init__(
             model,
@@ -87,6 +89,11 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             del_local_after_load: Remove local files after loading.
         """
         if local_path is None:
+            return
+
+        # hf_model-only checkpoints cannot be resumed - they lack sharded state
+        if self.checkpoint_contents == ["hf_model"]:
+            print(f"[rank-{self.rank}]: Skipping load_checkpoint - checkpoint_contents is ['hf_model'] only, no resumable state saved")
             return
 
         # every rank download its own checkpoint
@@ -159,31 +166,35 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         local_path = self.local_mkdir(local_path)
         torch.distributed.barrier()
 
-        # every rank will save its own model and optim shard
-        state_dict_cfg = ShardedStateDictConfig(offload_to_cpu=True if is_cuda_available else False)
-        optim_cfg = ShardedOptimStateDictConfig(offload_to_cpu=True if is_cuda_available else False)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            with get_fsdp_state_ctx(self.model, StateDictType.SHARDED_STATE_DICT, state_dict_cfg, optim_cfg):
-                model_state_dict = self.model.state_dict()
-                optimizer_state_dict = self.optimizer.state_dict() if self.optimizer is not None else None
-                lr_scheduler_state_dict = self.lr_scheduler.state_dict() if self.lr_scheduler is not None else None
+        # every rank will save its own model and optim shard (unless hf_model only mode)
+        if "model" in self.checkpoint_contents:
+            state_dict_cfg = ShardedStateDictConfig(offload_to_cpu=True if is_cuda_available else False)
+            optim_cfg = ShardedOptimStateDictConfig(offload_to_cpu=True if is_cuda_available else False)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                with get_fsdp_state_ctx(self.model, StateDictType.SHARDED_STATE_DICT, state_dict_cfg, optim_cfg):
+                    model_state_dict = self.model.state_dict()
+                    optimizer_state_dict = self.optimizer.state_dict() if self.optimizer is not None else None
+                    lr_scheduler_state_dict = self.lr_scheduler.state_dict() if self.lr_scheduler is not None else None
 
-                extra_state_dict = {
-                    "lr_scheduler": lr_scheduler_state_dict,
-                    "rng": self.get_rng_state(),
-                }
-                model_path = os.path.join(local_path, f"model_world_size_{self.world_size}_rank_{self.rank}.pt")
-                optim_path = os.path.join(local_path, f"optim_world_size_{self.world_size}_rank_{self.rank}.pt")
-                extra_path = os.path.join(local_path, f"extra_state_world_size_{self.world_size}_rank_{self.rank}.pt")
+                    extra_state_dict = {
+                        "lr_scheduler": lr_scheduler_state_dict,
+                        "rng": self.get_rng_state(),
+                    }
+                    model_path = os.path.join(local_path, f"model_world_size_{self.world_size}_rank_{self.rank}.pt")
+                    optim_path = os.path.join(local_path, f"optim_world_size_{self.world_size}_rank_{self.rank}.pt")
+                    extra_path = os.path.join(local_path, f"extra_state_world_size_{self.world_size}_rank_{self.rank}.pt")
 
-                print(f"[rank-{self.rank}]: Saving model to {os.path.abspath(model_path)}")
-                print(f"[rank-{self.rank}]: Saving optim to {os.path.abspath(optim_path)}")
-                print(f"[rank-{self.rank}]: Saving extra_state to {os.path.abspath(extra_path)}")
-                torch.save(model_state_dict, model_path)
-                torch.save(optimizer_state_dict, optim_path)  # TODO: address optimizer is None
-                torch.save(extra_state_dict, extra_path)
+                    print(f"[rank-{self.rank}]: Saving model to {os.path.abspath(model_path)}")
+                    print(f"[rank-{self.rank}]: Saving optim to {os.path.abspath(optim_path)}")
+                    print(f"[rank-{self.rank}]: Saving extra_state to {os.path.abspath(extra_path)}")
+                    torch.save(model_state_dict, model_path)
+                    torch.save(optimizer_state_dict, optim_path)  # TODO: address optimizer is None
+                    torch.save(extra_state_dict, extra_path)
 
+        # Extract model config (needed for hf_model saving)
+        model_config = None
+        generation_config = None
         if self.rank == 0:
             if fsdp_version(self.model) == 1:
                 unwrap_model = self.model._fsdp_wrapped_module
@@ -195,12 +206,15 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                 # Some model's name_or_path is empty if not initialized from pretrained,
                 # in this cases, we don't save generation config.
                 generation_config = GenerationConfig.from_pretrained(model_config.name_or_path)
-                generation_config.save_pretrained(local_path)
             else:
                 generation_config = None
 
-            model_config.save_pretrained(local_path)
-            self.processing_class.save_pretrained(local_path)
+            # Only save configs to main checkpoint dir if saving model/optimizer/extra
+            if "model" in self.checkpoint_contents:
+                if generation_config is not None:
+                    generation_config.save_pretrained(local_path)
+                model_config.save_pretrained(local_path)
+                self.processing_class.save_pretrained(local_path)
 
         # wait for everyone to dump to local
         torch.distributed.barrier()

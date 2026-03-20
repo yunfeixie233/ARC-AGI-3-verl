@@ -512,6 +512,20 @@ class ActorRolloutRefWorker(Worker):
             )
             log_gpu_memory_usage("After building sharding manager", logger=logger)
 
+        elif rollout_name == "api":
+            from verl.workers.rollout.api_rollout import APIRollout
+            from verl.workers.sharding_manager.base import BaseShardingManager
+            
+            log_gpu_memory_usage(f"Before building {rollout_name} rollout", logger=logger)
+            rollout = APIRollout(
+                config=self.config.rollout,
+                tokenizer=self.tokenizer,
+            )
+            log_gpu_memory_usage(f"After building {rollout_name} rollout", logger=logger)
+            
+            # API rollout doesn't need weight synchronization
+            rollout_sharding_manager = BaseShardingManager()
+
         else:
             raise NotImplementedError(f"Rollout name: {self.config.rollout.name} is not supported")
 
@@ -531,6 +545,34 @@ class ActorRolloutRefWorker(Worker):
         use_remove_padding = self.config.model.get("use_remove_padding", False)
         use_shm = self.config.model.get('use_shm', False)
         use_fused_kernels = self.config.model.get("use_fused_kernels", False)
+
+        # Check if this is API rollout (only needs tokenizer, not model)
+        is_api_rollout = (self._is_rollout and 
+                          not self._is_actor and 
+                          self.config.rollout.name == "api")
+        
+        if is_api_rollout:
+            # API rollout: Only load tokenizer and generation_config, skip model loading
+            from verl.utils.model import get_generation_config
+            
+            local_path = copy_to_local(self.config.model.path, use_shm=use_shm)
+            trust_remote_code = self.config.model.get("trust_remote_code", False)
+            
+            self.tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
+            self.processor = hf_processor(local_path, trust_remote_code=trust_remote_code)
+            self.generation_config = get_generation_config(local_path, trust_remote_code=trust_remote_code)
+            
+            # Set actor_module_fsdp to None since API rollout doesn't use it
+            self.actor_module_fsdp = None
+            self.actor_optimizer = None
+            self.actor_lr_scheduler = None
+            self.actor_model_config = None
+            
+            log_gpu_memory_usage("After loading tokenizer for API rollout (no model loaded)", logger=logger)
+            
+            # Build API rollout
+            self.rollout, self.rollout_sharding_manager = self._build_rollout(trust_remote_code=trust_remote_code)
+            return
 
         if self._is_actor or self._is_rollout:
             # we need the model for actor and rollout

@@ -408,12 +408,14 @@ class TrajectoryCollector:
             # Metric 2: Count by final absolute score (max level achieved)
             # Use final_score_this_traj from success dict (populated by env manager)
             # This shows what level the environment reached
-            # Some envs (e.g. webshop) may populate this, others may not
+            # Skip if key doesn't exist or array is too short (e.g., AlfWorld doesn't have this)
             if 'final_score_this_traj' in success:
-                final_absolute_score = int(success['final_score_this_traj'][traj_idx])
-                if final_absolute_score not in max_level_counts:
-                    max_level_counts[final_absolute_score] = 0
-                max_level_counts[final_absolute_score] += 1
+                final_score_arr = success['final_score_this_traj']
+                if isinstance(final_score_arr, np.ndarray) and traj_idx < len(final_score_arr):
+                    final_absolute_score = int(final_score_arr[traj_idx])
+                    if final_absolute_score not in max_level_counts:
+                        max_level_counts[final_absolute_score] = 0
+                    max_level_counts[final_absolute_score] += 1
             
             # Track first step where reward = 1 (for backward compatibility)
             if episode_rewards[traj_idx] == 1:
@@ -476,43 +478,37 @@ class TrajectoryCollector:
         
         return tuple(tuple(row) for row in grid_list)
 
-    def _compute_state_diversity(self, envs: EnvironmentManagerBase, mode: str = "action_history") -> Tuple[int, Dict[str, int]]:
+    def _compute_state_diversity(self, envs: EnvironmentManagerBase) -> Tuple[int, Dict[str, int]]:
         """
         Compute state diversity across all environments at the current step.
         
-        Supports:
-        - ALFWorld: Uses get_state_representations() for (gamefile, action_history) or (gamefile, observation) tuples
-        - ARC-AGI: Uses current_obs grids converted to hashable tuples
+        Compares the final game state (grid) across all n environments and counts
+        the occurrences of k different unique states.
         
         Args:
             envs: Environment manager containing current observations
-            mode: "action_history" (default) or "observation" - only applies to ALFWorld
             
         Returns:
             Tuple of (k, frequency_dict) where:
                 - k: Number of unique states
                 - frequency_dict: Dict mapping state_label (e.g., "State_0") to count
         """
-        # Check for ALFWorld-specific method first
-        if hasattr(envs, 'get_state_representations'):
-            hashable_states = envs.get_state_representations(mode=mode)
-            if not hashable_states:
-                return 0, {}
-        elif hasattr(envs, 'current_obs'):
-            # ARC-AGI grid-based approach
-            grids = []
-            for obs in envs.current_obs:
-                if isinstance(obs, dict) and 'grid' in obs:
-                    grid = obs['grid']
-                else:
-                    grid = obs
-                grids.append(grid)
-            hashable_states = [self._grid_to_hashable(g) for g in grids]
-        else:
+        # Skip for environments that don't have current_obs (e.g., AlfWorld)
+        if not hasattr(envs, 'current_obs'):
             return 0, {}
         
-        # Count occurrences of each unique state
-        state_counts = Counter(hashable_states)
+        # Extract grids from current observations
+        grids = []
+        for obs in envs.current_obs:
+            if isinstance(obs, dict) and 'grid' in obs:
+                grid = obs['grid']
+            else:
+                grid = obs
+            grids.append(grid)
+        
+        # Convert grids to hashable format and count occurrences
+        hashable_grids = [self._grid_to_hashable(g) for g in grids]
+        state_counts = Counter(hashable_grids)
         
         # Number of unique states
         k = len(state_counts)
@@ -520,7 +516,7 @@ class TrajectoryCollector:
         # Create frequency dict with state indices as keys
         # Sort by count (descending) for consistent ordering
         sorted_states = sorted(state_counts.items(), key=lambda x: -x[1])
-        frequency_dict = {"State_{}".format(i): count for i, (_, count) in enumerate(sorted_states)}
+        frequency_dict = {f"State_{i}": count for i, (_, count) in enumerate(sorted_states)}
         
         return k, frequency_dict
 
@@ -528,8 +524,7 @@ class TrajectoryCollector:
         self,
         k: int,
         frequency_dict: Dict[str, int],
-        global_step: int,
-        suffix: str = ""
+        global_step: int
     ):
         """
         Log state diversity metrics to wandb.
@@ -541,13 +536,16 @@ class TrajectoryCollector:
             k: Number of unique states
             frequency_dict: Dict mapping state_label to count
             global_step: Current training step
-            suffix: Optional suffix for metric names (e.g., "_by_obs", "_by_action")
         """
         import wandb
         
         # Check if wandb is initialized
         if not hasattr(wandb, 'run') or wandb.run is None:
-            logger.warning("wandb not initialized, skipping state diversity logging at step {}".format(global_step))
+            logger.warning(f"wandb not initialized, skipping state diversity logging at step {global_step}")
+            return
+        
+        # Skip if no diversity data (e.g., environment doesn't support current_obs)
+        if k == 0 and not frequency_dict:
             return
         
         # Create bar chart data
@@ -559,15 +557,13 @@ class TrajectoryCollector:
             table=table,
             label="state",
             value="count",
-            title="State Diversity{} at Step {} (k={})".format(suffix, global_step, k)
+            title=f"State Diversity at Training Step {global_step} (k={k} unique states)"
         )
         
-        # Log metrics with suffix
-        metric_name = "rollout_stats/num_unique_states{}".format(suffix)
-        chart_name = "state_diversity{}_step_{:04d}".format(suffix, global_step)
+        # Log metrics
         wandb.log({
-            chart_name: bar_plot,
-            metric_name: k
+            f"state_diversity_step_{global_step:04d}": bar_plot,
+            "rollout_stats/num_unique_states": k
         }, step=global_step)
 
     def _prepare_nested_trajectories(self, total_batch_list, total_infos, 
@@ -601,21 +597,17 @@ class TrajectoryCollector:
                 wandb_image = wandb.Image(obs_image) if obs_image is not None else None
                 
                 # Format success metrics
-                # Note: Some arrays in success dict may have fewer elements than batch_size
-                # (e.g., task-specific success rates in ALFWorld only have entries for matching tasks)
-                # These task-specific arrays are NOT indexed by trajectory, so we skip them.
-                # Only include metrics that have one entry per trajectory (len == batch_size).
-                batch_size = len(total_batch_list)
                 success_metrics = []
                 for k, v in success.items():
                     if isinstance(v, np.ndarray):
-                        if len(v) == batch_size:
+                        if traj_idx < len(v):
                             value = float(v[traj_idx])
-                            success_metrics.append(f"{k}: {value:.4f}")
-                        # Skip task-specific metrics that don't align with trajectory indices
+                        else:
+                            # Skip metrics where array is shorter than trajectory count
+                            continue
                     else:
                         value = float(v)
-                        success_metrics.append(f"{k}: {value:.4f}")
+                    success_metrics.append(f"{k}: {value:.4f}")
                 success_metrics_str = ", ".join(success_metrics)
                 
                 # Create table row for this step
@@ -673,21 +665,17 @@ class TrajectoryCollector:
                 wandb_image = wandb.Image(obs_image) if obs_image is not None else None
                 
                 # Format success metrics
-                # Note: Some arrays in success dict may have fewer elements than batch_size
-                # (e.g., task-specific success rates in ALFWorld only have entries for matching tasks)
-                # These task-specific arrays are NOT indexed by trajectory, so we skip them.
-                # Only include metrics that have one entry per trajectory (len == batch_size).
-                batch_size = len(episode_rewards)
                 success_metrics = []
                 for k, v in success.items():
                     if isinstance(v, np.ndarray):
-                        if len(v) == batch_size:
+                        if traj_idx < len(v):
                             value = float(v[traj_idx])
-                            success_metrics.append(f"{k}: {value:.4f}")
-                        # Skip task-specific metrics that don't align with trajectory indices
+                        else:
+                            # Skip metrics where array is shorter than trajectory count
+                            continue
                     else:
                         value = float(v)
-                        success_metrics.append(f"{k}: {value:.4f}")
+                    success_metrics.append(f"{k}: {value:.4f}")
                 success_metrics_str = ", ".join(success_metrics)
                 
                 # Create table row for this step
@@ -713,7 +701,6 @@ class TrajectoryCollector:
             episode_lengths: np.ndarray,
             success: Dict[str, np.ndarray],
             traj_uid: np.ndarray,
-            tool_callings: np.ndarray,
             ) -> DataProto:
         """
         Collect and organize trajectory data, handling batch size adjustments to meet parallel training requirements.
@@ -724,7 +711,6 @@ class TrajectoryCollector:
             episode_lengths (np.ndarray): Total steps for each environment
             success (Dict[str, np.ndarray]): Success samples for each environment
             traj_uid (np.ndarray): Trajectory unique identifiers
-            tool_callings (np.ndarray): Number of tool callings for each environment
         Returns:
             DataProto: Collected and organized trajectory data, or None if empty
         """
@@ -754,8 +740,6 @@ class TrajectoryCollector:
                     data['episode_rewards'] = episode_rewards[bs]
                     # episode_lengths
                     data['episode_lengths'] = episode_lengths[bs]
-                    # tool_callings
-                    data['tool_callings'] = tool_callings[bs]
                     # success_rate
                     for key, value in success_rate.items():
                         data[key] = value
@@ -1135,7 +1119,6 @@ class TrajectoryCollector:
             actor_rollout_wg,
             envs: EnvironmentManagerBase,
             global_step: int = 0,
-            is_train: bool = True,
             ) -> tuple:
         """
         Collects trajectories through parallel agent-environment interaction.
@@ -1152,7 +1135,6 @@ class TrajectoryCollector:
             actor_rollout_wg (WorkerGroup): Worker group containing the actor model for policy decisions
             envs (EnvironmentManagerBase): Environment manager containing parallel environment instances
             global_step (int): Current global training step for trajectory logging
-            is_train (bool): Whether in training mode (uses max_steps) or validation mode (uses val_max_steps)
         
         Returns:
             tuple: (total_batch_list, episode_rewards, episode_lengths, success, traj_uid)
@@ -1180,25 +1162,14 @@ class TrajectoryCollector:
         total_infos = [[] for _ in range(batch_size)]
         episode_lengths = np.zeros(batch_size, dtype=np.float32)
         episode_rewards = np.zeros(batch_size, dtype=np.float32)
-        tool_callings = np.zeros(batch_size, dtype=np.float32)
         previous_text_action = None
         if hasattr(self.config.algorithm, 'max_rollout_retry_attempts'):
             max_retry_attempts = self.config.algorithm.max_rollout_retry_attempts
         else:
             max_retry_attempts = 1
         
-        # Determine max steps based on training or validation mode
-        # In persistence mode, use max_steps_per_training for training
-        if is_train:
-            if self.config.env.get('enable_persistence', False):
-                max_steps = self.config.env.max_steps_per_training
-            else:
-                max_steps = self.config.env.max_steps
-        else:
-            max_steps = self.config.env.val_max_steps
-        
         # Trajectory collection loop
-        for _step in range(max_steps):
+        for _step in range(self.config.env.max_steps):
             active_masks = np.logical_not(is_done)
 
             batch = self.preprocess_batch(gen_batch=gen_batch, obs=obs)
@@ -1262,9 +1233,6 @@ class TrajectoryCollector:
             else:
                 batch.non_tensor_batch['is_action_valid'] = np.ones(batch_size, dtype=bool)
 
-            if 'tool_calling' in infos[0]:
-                tool_callings[active_masks] += np.array([info['tool_calling'] for info in infos], dtype=np.float32)[active_masks]
-
             # Handle fallback steps: Keep them ACTIVE for training so the model learns from format errors
             # The invalid_action_penalty in ray_trainer.py will apply a penalty based on is_action_valid
             # This teaches the model that invalid format = negative reward
@@ -1306,18 +1274,8 @@ class TrajectoryCollector:
         
         # Compute and log state diversity across all environments
         # This measures how many unique final game states exist across n environments
-        # Supports ARC-AGI (grid-based) and ALFWorld (action-history-based and observation-based)
-        if hasattr(envs, 'get_state_representations'):
-            # ALFWorld: log both action-history-based and observation-based diversity
-            k_action, freq_action = self._compute_state_diversity(envs, mode="action_history")
-            self._log_state_diversity_to_wandb(k_action, freq_action, global_step, suffix="_by_action")
-            
-            k_obs, freq_obs = self._compute_state_diversity(envs, mode="observation")
-            self._log_state_diversity_to_wandb(k_obs, freq_obs, global_step, suffix="_by_obs")
-        elif hasattr(envs, 'current_obs'):
-            # ARC-AGI: grid-based diversity only
-            k, frequency_dict = self._compute_state_diversity(envs)
-            self._log_state_diversity_to_wandb(k, frequency_dict, global_step)
+        k, frequency_dict = self._compute_state_diversity(envs)
+        self._log_state_diversity_to_wandb(k, frequency_dict, global_step)
         
         success: Dict[str, np.ndarray] = envs.success_evaluator(
                     total_infos=total_infos,
@@ -1344,19 +1302,16 @@ class TrajectoryCollector:
         success['no_change_frames_total'] = total_no_change_frames
         success['total_frames'] = total_frames
         
-        # Update synchronizer with final scores if enabled (ARC only)
-        # ALFWorld synchronizer uses observation-based sync, not score-based
+        # Update synchronizer with final scores if enabled
         if hasattr(envs, 'synchronizer') and envs.synchronizer is not None:
-            from agent_system.environments.synchronizer import ARCSynchronizer
-            if isinstance(envs.synchronizer, ARCSynchronizer):
-                for env_idx in range(batch_size):
-                    if len(total_infos[env_idx]) > 0:
-                        final_info = total_infos[env_idx][-1]
-                        envs.synchronizer.update_score(
-                            env_id=env_idx,
-                            score=final_info['score'],
-                            state=final_info['state']
-                        )
+            for env_idx in range(batch_size):
+                if len(total_infos[env_idx]) > 0:
+                    final_info = total_infos[env_idx][-1]
+                    envs.synchronizer.update_score(
+                        env_id=env_idx,
+                        score=final_info['score'],
+                        state=final_info['state']
+                    )
         
         # WANDB LOGGING POINT: Always log trajectories immediately after collection
         # - Vanilla mode (filter_groups.enable=False): Logs once per training step
@@ -1371,7 +1326,7 @@ class TrajectoryCollector:
             traj_uid=traj_uid,
             global_step=global_step
         )
-        return total_batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings
+        return total_batch_list, episode_rewards, episode_lengths, success, traj_uid
     
     def dynamic_multi_turn_loop(
             self,
@@ -1410,7 +1365,6 @@ class TrajectoryCollector:
         total_episode_lengths = []
         total_success = []
         total_traj_uid = []
-        total_tool_callings = []
         try_count: int = 0
         max_try_count = self.config.algorithm.filter_groups.max_num_gen_batches
         target_size = self.config.data.train_batch_size * self.config.env.rollout.n
@@ -1426,12 +1380,11 @@ class TrajectoryCollector:
             # - Each batch will be logged separately to wandb
             # - If loop runs multiple times, there will be multiple logs per training step
             # - No consolidated logging at the end
-            batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings = self.vanilla_multi_turn_loop(
+            batch_list, episode_rewards, episode_lengths, success, traj_uid = self.vanilla_multi_turn_loop(
                 gen_batch=gen_batch,
                 actor_rollout_wg=actor_rollout_wg,
                 envs=envs,
                 global_step=global_step,
-                is_train=True,  # dynamic_multi_turn_loop is only called during training
             )
             
             # Check if rollout returned empty (failed after all retries)
@@ -1442,16 +1395,14 @@ class TrajectoryCollector:
             logger.info(f"vanilla_multi_turn_loop succeeded on try_count={try_count}")
             
             # TEMPORARILY DISABLED: filter_group_data for debugging/testing
-            # batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings = filter_group_data(
-            #     batch_list=batch_list, 
-            #     episode_rewards=episode_rewards, 
-            #     episode_lengths=episode_lengths, 
-            #     success=success, 
-            #     traj_uid=traj_uid, 
-            #     tool_callings=tool_callings,
-            #     config=self.config,
-            #     last_try=(try_count == max_try_count),
-            # )
+            # batch_list, episode_rewards, episode_lengths, success, traj_uid = filter_group_data(batch_list=batch_list, 
+            #                                                                                     episode_rewards=episode_rewards, 
+            #                                                                                     episode_lengths=episode_lengths, 
+            #                                                                                     success=success, 
+            #                                                                                     traj_uid=traj_uid, 
+            #                                                                                     config=self.config,
+            #                                                                                     last_try=(try_count == max_try_count),
+            #                                                                                     )
             # Note: Without filtering, all generated trajectories will be kept (no reward variance filtering)
             
             # Keep nested structure: batch_list remains List[List[Dict]]
@@ -1461,15 +1412,13 @@ class TrajectoryCollector:
             total_episode_lengths.append(episode_lengths)
             total_success.append(success)
             total_traj_uid.append(traj_uid)
-            total_tool_callings.append(tool_callings)
         
         if len(total_batch_list) == 0:
             logger.warning("No successful rollouts in dynamic sampling, returning empty DataProto")
-            return [], np.array([]), np.array([]), {}, np.array([]), np.array([])
+            return [], np.array([]), np.array([]), {}, np.array([])
         
         total_episode_rewards = np.concatenate(total_episode_rewards, axis=0)
         total_episode_lengths = np.concatenate(total_episode_lengths, axis=0)
-        total_tool_callings = np.concatenate(total_tool_callings, axis=0)
         
         # Aggregate success metrics - handle both per-trajectory arrays and scalar metrics
         total_success_dict = {}
@@ -1497,7 +1446,7 @@ class TrajectoryCollector:
         # Each call to vanilla_multi_turn_loop logs its own data (log_to_wandb=True)
         # This means multiple logs per training step if loop runs multiple iterations
 
-        return total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, total_tool_callings
+        return total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid
 
     def multi_turn_loop(
             self,
@@ -1536,7 +1485,7 @@ class TrajectoryCollector:
         # Initial observations from the environment
         if self.config.algorithm.filter_groups.enable and is_train:
             # Dynamic Sampling (for DAPO and Dynamic GiGPO)
-            total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, total_tool_callings = \
+            total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid = \
                 self.dynamic_multi_turn_loop(
                 gen_batch=gen_batch,
                 actor_rollout_wg=actor_rollout_wg,
@@ -1545,13 +1494,12 @@ class TrajectoryCollector:
             )
         else:
             # Vanilla Sampling (retry logic is inside vanilla_multi_turn_loop)
-            total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, total_tool_callings = \
+            total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid = \
                 self.vanilla_multi_turn_loop(
                 gen_batch=gen_batch,
                 actor_rollout_wg=actor_rollout_wg,
                 envs=envs,
                 global_step=global_step,
-                is_train=is_train,
             )
         if len(total_batch_list) == 0:
             logger.warning("No successful rollouts collected, returning None")
@@ -1560,7 +1508,6 @@ class TrajectoryCollector:
         assert len(total_batch_list) == len(total_episode_rewards)
         assert len(total_batch_list) == len(total_episode_lengths)
         assert len(total_batch_list) == len(total_traj_uid)
-        assert len(total_batch_list) == len(total_tool_callings)
         
 
         # Create trajectory data
@@ -1570,6 +1517,5 @@ class TrajectoryCollector:
             episode_lengths=total_episode_lengths,
             success=total_success,
             traj_uid=total_traj_uid,
-            tool_callings=total_tool_callings,
         )
         return gen_batch_output

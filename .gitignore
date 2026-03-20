@@ -11,7 +11,6 @@
 **/detailed_trajectories
 **/rollout_logs
 **/alfworld-cache
-docker/
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
@@ -130,8 +129,18 @@ log
 *.out
 outputs
 
-# appworld
+# data and checkpoints
 data/
+checkpoint/
 .tmp
 *ports
+
+# IDE config
+.cursor/
+
+# test outputs
+test_outputs/
+
+# validation logs
+validation_logs/
 

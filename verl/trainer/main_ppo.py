@@ -38,38 +38,11 @@ def run_ppo(config) -> None:
         ray.init(
             runtime_env={"env_vars": {"TOKENIZERS_PARALLELISM": "true", "NCCL_DEBUG": "WARN", "VLLM_LOGGING_LEVEL": "WARN", "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "true"}},
             num_cpus=config.ray_init.num_cpus,
+            include_dashboard=False,
         )
 
     runner = TaskRunner.remote()
     ray.get(runner.run.remote(config))
-
-
-def validate_persistence_config(config):
-    """Validate persistence mode configuration.
-    
-    Raises AssertionError if configuration is invalid.
-    """
-    enable_persistence = config.env.get('enable_persistence', False)
-    
-    if enable_persistence:
-        # Persistence mode: MUST use new config, CANNOT use old max_steps
-        assert config.env.get('max_steps_per_training') is not None, \
-            "enable_persistence=True requires env.max_steps_per_training"
-        assert config.env.get('max_steps_per_env') is not None, \
-            "enable_persistence=True requires env.max_steps_per_env"
-        assert config.env.max_steps_per_env >= config.env.max_steps_per_training, \
-            f"max_steps_per_env ({config.env.max_steps_per_env}) must be >= max_steps_per_training ({config.env.max_steps_per_training})"
-        
-        # STRICT: Fail if old config is used with persistence
-        if config.env.get('max_steps') is not None:
-            raise AssertionError(
-                "enable_persistence=True cannot use env.max_steps. "
-                "Use env.max_steps_per_training and env.max_steps_per_env instead."
-            )
-    else:
-        # Non-persistence mode: MUST use max_steps
-        assert config.env.get('max_steps') is not None, \
-            "enable_persistence=False requires env.max_steps"
 
 
 @ray.remote(num_cpus=1)  # please make sure main_task is not scheduled on head
@@ -84,9 +57,6 @@ class TaskRunner:
 
         pprint(OmegaConf.to_container(config, resolve=True))  # resolve=True will eval symbol values
         OmegaConf.resolve(config)
-
-        # Validate persistence mode configuration
-        validate_persistence_config(config)
 
         # download the checkpoint from hdfs
         local_path = copy_to_local(config.actor_rollout_ref.model.path, use_shm=config.actor_rollout_ref.model.get("use_shm", False))
@@ -190,28 +160,11 @@ class TaskRunner:
             if not config.env.get('enable_persistence', False):
                 raise ValueError("enable_sync=True requires enable_persistence=True")
             
-            from agent_system.environments.synchronizer import create_synchronizer
+            from agent_system.environments.synchronizer import EnvironmentSynchronizer
             num_train_envs = config.data.train_batch_size * config.env.rollout.n
-            
-            # Determine group_size based on environment
-            env_name = config.env.env_name if hasattr(config.env, 'env_name') else ''
-            if 'alfworld' in env_name.lower():
-                group_size = config.env.rollout.n
-            else:
-                group_size = 1
-            
-            synchronizer = create_synchronizer(
-                env_name=env_name,
-                num_envs=num_train_envs,
-                config=config,
-                group_size=group_size
-            )
+            synchronizer = EnvironmentSynchronizer(num_envs=num_train_envs, config=config)
             envs.synchronizer = synchronizer
-            
             print(f"Environment synchronization enabled for {num_train_envs} training environments")
-            print(f"  Synchronizer type: {type(synchronizer).__name__}")
-            if group_size > 1:
-                print(f"  Group-level sync with group_size={group_size}, num_groups={num_train_envs // group_size}")
 
         from verl.utils.dataset.rl_dataset import collate_fn
 

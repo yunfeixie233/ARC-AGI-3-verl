@@ -575,6 +575,20 @@ class RayPPOTrainer:
             assert config.actor_rollout_ref.rollout.multi_turn.tool_config_path is not None, "tool_config_path must be set when enabling multi_turn with tool, due to no role-playing support"
             assert config.algorithm.adv_estimator in [AdvantageEstimator.GRPO], "only GRPO is tested for multi-turn with tool"
 
+        # API rollout requires rollout_only mode (no backward pass)
+        if config.actor_rollout_ref.rollout.name == "api":
+            assert config.trainer.rollout_only, (
+                "API rollout requires trainer.rollout_only=True. "
+                "API-based inference cannot synchronize weights with training. "
+                "Use vllm or hf rollout for training, or set +trainer.rollout_only=True for evaluation."
+            )
+            
+            # Also verify return_raw_chat is enabled
+            assert config.data.return_raw_chat, (
+                "API rollout requires data.return_raw_chat=True. "
+                "This provides the raw chat structure for OpenAI API calls."
+            )
+
         print("[validate_config] All configuration checks passed successfully!")
 
     def _create_dataloader(self, train_dataset, val_dataset, collate_fn, train_sampler):
@@ -781,7 +795,8 @@ class RayPPOTrainer:
 
             reward_tensor_lst.append(reward_tensor)
             data_source_lst.append(test_batch.non_tensor_batch.get('data_source', ['unknown'] * reward_tensor.shape[0]))
-            tool_calling_list.append(test_output_gen_batch.non_tensor_batch['tool_callings'])
+            if 'tool_callings' in test_output_gen_batch.non_tensor_batch:
+                tool_calling_list.append(test_output_gen_batch.non_tensor_batch['tool_callings'])
             traj_uid_list.append(test_output_gen_batch.non_tensor_batch['traj_uid'])
             # success rate
             for k in test_batch.non_tensor_batch.keys():
@@ -797,7 +812,7 @@ class RayPPOTrainer:
 
         reward_tensor = torch.cat(reward_tensor_lst, dim=0).sum(-1).cpu()  # (batch_size,)
         data_sources = np.concatenate(data_source_lst, axis=0)
-        tool_callings = np.concatenate(tool_calling_list, axis=0)
+        tool_callings = np.concatenate(tool_calling_list, axis=0) if tool_calling_list else None
         traj_uids = np.concatenate(traj_uid_list, axis=0)
         success_rate = {k: np.mean(v) for k, v in success_rate_dict.items()}
 
@@ -814,13 +829,14 @@ class RayPPOTrainer:
         data_source_tool_calling = {}
         unique_traj_uid, unique_idx = np.unique(traj_uids, return_index=True)
         unique_data_sources = data_sources[unique_idx]
-        unique_tool_callings = tool_callings[unique_idx]
-
-        for i in range(unique_tool_callings.shape[0]):
-            data_source = unique_data_sources[i]
-            if data_source not in data_source_tool_calling:
-                data_source_tool_calling[data_source] = []
-            data_source_tool_calling[data_source].append(unique_tool_callings[i].item())
+        
+        if tool_callings is not None:
+            unique_tool_callings = tool_callings[unique_idx]
+            for i in range(unique_tool_callings.shape[0]):
+                data_source = unique_data_sources[i]
+                if data_source not in data_source_tool_calling:
+                    data_source_tool_calling[data_source] = []
+                data_source_tool_calling[data_source].append(unique_tool_callings[i].item())
 
         metric_dict = {}
         for data_source, rewards in data_source_reward.items():
@@ -1022,26 +1038,24 @@ class RayPPOTrainer:
         
         self.envs.current_training_step = self.global_steps
         
-        # Build kwargs based on synchronizer type
-        from agent_system.environments.synchronizer import ARCSynchronizer, ALFWorldSynchronizer
-        
-        if isinstance(self.envs.synchronizer, ALFWorldSynchronizer):
-            sync_mapping = self.envs.synchronizer.evaluate_sync_policy(
-                sync_strategy=self.config.env.get('sync_strategy', 'random')
-            )
-        else:
-            # ARC or default
-            sync_mapping = self.envs.synchronizer.evaluate_sync_policy(
-                sync_score_gap=self.config.env.get('sync_score_gap', 2),
-                sync_strategy=self.config.env.get('sync_strategy', 'random')
-            )
+        sync_mapping = self.envs.synchronizer.evaluate_sync_policy(
+            sync_score_gap=self.config.env.get('sync_score_gap', 2),
+            sync_strategy=self.config.env.get('sync_strategy', 'random')
+        )
         
         if len(sync_mapping) == 0:
             return
         
         logger.warning(
             f"[SYNC_TRIGGER] training_step={self.global_steps}, "
-            f"sync_mapping={sync_mapping}, num_synced={len(sync_mapping)}"
+            f"sync_mapping={sync_mapping}, "
+            f"current_scores={self.envs.synchronizer._current_scores}"
+        )
+        
+        import logging
+        logging.info(
+            f"Synchronizing {len(sync_mapping)} environments at step {self.global_steps}. "
+            f"Mapping: {sync_mapping}"
         )
         
         self.envs.synchronizer.execute_sync(
@@ -1172,20 +1186,6 @@ class RayPPOTrainer:
                                                                 is_train=True,
                                                                 global_step=self.global_steps,
                                                                 )
-                        
-                        # Collect persistence mode episode statistics (backward compatible)
-                        if hasattr(self.envs, 'get_episode_statistics'):
-                            episode_stats = self.envs.get_episode_statistics(clear=True)
-                            if episode_stats is not None:
-                                metrics.update({
-                                    'train/true_episode_length_mean': float(episode_stats['mean_length']),
-                                    'train/true_episode_length_min': float(episode_stats['min_length']),
-                                    'train/true_episode_length_max': float(episode_stats['max_length']),
-                                    'train/completed_episodes_count': int(episode_stats['num_completed']),
-                                })
-                                # Add forced resets count if available
-                                if 'forced_resets' in episode_stats:
-                                    metrics['train/forced_resets_count'] = int(episode_stats['forced_resets'])
                         
                         # Skip this iteration if rollout failed and drop_failed_rollouts=True
                         if gen_batch_output is None or len(gen_batch_output.batch) == 0:

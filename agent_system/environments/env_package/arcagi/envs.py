@@ -11,7 +11,7 @@ from typing import List, Tuple, Dict, Any, Optional
 import gym
 import ray
 import time
-from agent_system.environments.env_package.sokoban.sokoban.base import BaseDiscreteActionEnv
+from agent_system.environments.base_env import BaseDiscreteActionEnv
 from dataclasses import dataclass, field
 
 import dotenv
@@ -19,6 +19,22 @@ import dotenv
 logger = logging.getLogger(__name__)
 
 dotenv.load_dotenv()
+
+# Lazy imports for local mode
+_arc_agi_imported = False
+_Arcade = None
+_OperationMode = None
+_GameAction = None
+
+def _ensure_arc_agi():
+    global _arc_agi_imported, _Arcade, _OperationMode, _GameAction
+    if not _arc_agi_imported:
+        from arc_agi import Arcade, OperationMode
+        from arcengine import GameAction
+        _Arcade = Arcade
+        _OperationMode = OperationMode
+        _GameAction = GameAction
+        _arc_agi_imported = True
 
 
 @dataclass
@@ -37,8 +53,8 @@ class ARCFrameData:
             game_id=data["game_id"],
             frame=data["frame"],
             state=data["state"],
-            score=data["score"],
-            guid=data["guid"]
+            score=data.get("score", 0),
+            guid=data.get("guid")
         )
 
 
@@ -84,11 +100,11 @@ class ARCEnv(BaseDiscreteActionEnv):
     INVALID_ACTION = -1
     PENALTY_FOR_INVALID = 0  # No penalty for now as requested
     
-    def __init__(self, mode='both', game_id=None, api_key=None, root_url=None, 
+    def __init__(self, mode='both', game_id=None, api_key=None, root_url=None,
                  imitation_jsonl=None, imitation_reward=0.5, **kwargs):
         """
         Initialize ARC-AGI environment.
-        
+
         Args:
             mode: 'rgb_array', 'grid', 'both', 'list', 'state'
             game_id: Specific game to play (e.g., 'lp85')
@@ -101,21 +117,27 @@ class ARCEnv(BaseDiscreteActionEnv):
             no_passing_penalty_value: Penalty value when score doesn't increase (default: -0.1)
             enable_no_change_penalty: If True, apply penalty when frame doesn't change (default: False)
             no_change_penalty_value: Penalty value when frame doesn't change (default: -0.1)
+            use_local: If True, use local arc_agi engine instead of API (much faster)
         """
         BaseDiscreteActionEnv.__init__(self)
-        
+
         self.mode = mode
         self.game_id = game_id if game_id is not None else "lp85-d265526edbaa"
         self.api_key = api_key or os.getenv("ARC_API_KEY")
-        
+
+        # Local mode support
+        self.use_local = kwargs.get('use_local', False)
+        self.local_arcade = None
+        self.local_env = None
+
         # Persistence support
         self.persistence_enabled = kwargs.get('persistence_enabled', False)
         self.first_reset_done = False
-        
+
         # No passing penalty support (when score doesn't increase)
         self.enable_no_passing_penalty = kwargs.get('enable_no_passing_penalty', False)
         self.no_passing_penalty_value = kwargs.get('no_passing_penalty_value', -0.1)
-        
+
         # No change penalty support (when frame doesn't change)
         self.enable_no_change_penalty = kwargs.get('enable_no_change_penalty', False)
         self.no_change_penalty_value = kwargs.get('no_change_penalty_value', -0.1)
@@ -123,33 +145,92 @@ class ARCEnv(BaseDiscreteActionEnv):
 
         root_url = "https://three.arcprize.org"
         self.root_url = root_url
-        
+
         # Imitation learning parameters
         self.imitation_jsonl = imitation_jsonl
         self.imitation_reward = imitation_reward
         self.imitation_data = []
-        
+
         # Load imitation data if provided
         if self.imitation_jsonl:
             self._load_imitation_data()
-        
-        
-        # Initialize API session
-        self._initialize_session()
-        
+
         # Game state
         self.current_guid = None
         self.current_frame = None
         self.card_id = None
         self.available_games = []
-        
+
         # Action space (0-6 for RESET and ACTION1-6)
         self.ACTION_SPACE = gym.spaces.Discrete(7, start=0)
-        
-        # Check server connectivity and get available games
-        self._check_server_connection()
-        self._fetch_available_games()
+
+        if self.use_local:
+            self._initialize_local_env()
+        else:
+            # Initialize API session
+            self._initialize_session()
+            # Check server connectivity and get available games
+            self._check_server_connection()
+            self._fetch_available_games()
     
+    def _initialize_local_env(self):
+        """Initialize local arc_agi engine for offline mode."""
+        _ensure_arc_agi()
+        # Extract game name without version suffix for arc.make()
+        game_name = self.game_id.split('-')[0] if '-' in self.game_id else self.game_id
+        # Try offline first (fastest, no API calls)
+        self.local_arcade = _Arcade(
+            operation_mode=_OperationMode.OFFLINE,
+            arc_api_key=self.api_key
+        )
+        self.local_env = self.local_arcade.make(game_name)
+        if self.local_env is None:
+            # Game not cached locally yet. Use online to download, then recreate offline.
+            logger.info(f"Game {game_name} not found locally, downloading via API...")
+            online_arcade = _Arcade(
+                operation_mode=_OperationMode.ONLINE,
+                arc_api_key=self.api_key
+            )
+            # make() downloads the game files
+            online_arcade.make(game_name)
+            # Now retry offline
+            self.local_arcade = _Arcade(
+                operation_mode=_OperationMode.OFFLINE,
+                arc_api_key=self.api_key
+            )
+            self.local_env = self.local_arcade.make(game_name)
+            if self.local_env is None:
+                raise RuntimeError(f"Failed to create local env for game: {game_name}")
+
+    def _local_response_to_dict(self, obs):
+        """Convert local FrameDataRaw to dict matching API response format."""
+        # Extract frame as list of lists (API format)
+        frame = obs.frame
+        if frame and hasattr(frame[0], 'tolist'):
+            frame = [f.tolist() for f in frame]
+        elif frame and hasattr(frame[0], 'shape'):
+            frame = [np.array(f).tolist() for f in frame]
+
+        # Convert GameState enum to string
+        state = str(obs.state)
+        if hasattr(obs.state, 'value'):
+            state = obs.state.value
+        # Normalize state names
+        if state == 'GameState.NOT_FINISHED':
+            state = 'NOT_FINISHED'
+        elif state == 'GameState.WIN':
+            state = 'WIN'
+        elif state == 'GameState.GAME_OVER':
+            state = 'GAME_OVER'
+
+        return {
+            "game_id": obs.game_id,
+            "frame": frame,
+            "state": state,
+            "score": getattr(obs, 'levels_completed', 0),
+            "guid": obs.guid
+        }
+
     def _load_imitation_data(self):
         """Load expert demonstrations from JSONL file."""
         import json
@@ -337,10 +418,29 @@ class ARCEnv(BaseDiscreteActionEnv):
             }
             return obs, info
         
+        if self.use_local:
+            # Local mode: reset the local engine directly
+            local_obs = self.local_env.reset()
+            response_data = self._local_response_to_dict(local_obs)
+            self.current_guid = response_data["guid"]
+            self.current_frame = response_data
+            self.card_id = "local"
+            self.first_reset_done = True
+
+            obs = self.render(self.mode)
+            info = {
+                "game_id": self.game_id,
+                "guid": self.current_guid,
+                "score": response_data["score"],
+                "state": response_data["state"],
+                "won": response_data["state"] == "WIN"
+            }
+            return obs, info
+
         # Normal reset path: ONLY open scorecard (do NOT send RESET action)
         # The RESET action will be sent as the first action via step(action=0)
         self.card_id = self._open_scorecard()
-        
+
         # Create initial frame with NOT_PLAYED state (before RESET is sent)
         # The guid will be set when the first RESET action is executed
         initial_frame_data = {
@@ -350,13 +450,13 @@ class ARCEnv(BaseDiscreteActionEnv):
             "score": 0,
             "guid": ""
         }
-        
+
         self.current_guid = ""
         self.current_frame = initial_frame_data
-        
+
         # Mark that first reset is complete
         self.first_reset_done = True
-        
+
         obs = self.render(self.mode)
         info = {
             "game_id": self.game_id,
@@ -365,7 +465,7 @@ class ARCEnv(BaseDiscreteActionEnv):
             "state": "NOT_PLAYED",
             "won": False
         }
-        
+
         return obs, info
     
     def _initialize_session(self):
@@ -402,7 +502,7 @@ class ARCEnv(BaseDiscreteActionEnv):
     
     def step(self, action: int, action_data: Optional[Dict[str, Any]] = None):
         """Execute an action in the environment.
-        
+
         Args:
             action: Action ID (0-6)
             action_data: Optional dict with additional data (e.g., {'x': 10, 'y': 20} for ACTION6)
@@ -410,7 +510,10 @@ class ARCEnv(BaseDiscreteActionEnv):
         # Check for invalid action
         if action not in self.ACTION_LOOKUP:
             raise ValueError(f"Invalid action: {action}")
-        
+
+        if self.use_local:
+            return self._step_local(action, action_data)
+
         # Validate environment state before making API request
         if self.card_id is None:
             raise RuntimeError(
@@ -418,7 +521,7 @@ class ARCEnv(BaseDiscreteActionEnv):
                 f"Call reset() before step(). "
                 f"State: game_id={self.game_id}, guid='{self.current_guid}'"
             )
-        
+
         # For non-RESET actions, verify game was started (has guid)
         if action != 0 and not self.current_guid:
             raise RuntimeError(
@@ -426,25 +529,25 @@ class ARCEnv(BaseDiscreteActionEnv):
                 f"RESET action (action=0) must be sent first to start the game. "
                 f"State: card_id={self.card_id}, game_id={self.game_id}"
             )
-        
+
         action_name = self.ACTION_LOOKUP[action]
-        
+
         # Build request data
         # Use self.game_id directly (not from current_frame) to avoid corruption
         request_data = {
             "game_id": self.game_id,
             "card_id": self.card_id
         }
-        
+
         # Only add guid if it exists (not empty string)
         # Initial RESET should not include guid - it's obtained from the response
         if self.current_guid:
             request_data["guid"] = self.current_guid
-        
+
         # Add any additional action data (e.g., x,y for ACTION6)
         if action_data:
             request_data.update(action_data)
-        
+
         # Execute action with retry
         response = self._retry_api_call(
             lambda: self.session.post(
@@ -453,7 +556,7 @@ class ARCEnv(BaseDiscreteActionEnv):
                 timeout=10
             )
         )
-        
+
         response_data = response.json()
         
         # Get previous score and frame before updating
@@ -537,6 +640,99 @@ class ARCEnv(BaseDiscreteActionEnv):
         
         return obs, reward, done, info
     
+    def _step_local(self, action: int, action_data: Optional[Dict[str, Any]] = None):
+        """Execute a step using the local arc_agi engine."""
+        _ensure_arc_agi()
+
+        # Get previous score and frame before updating
+        prev_frame = ARCFrameData.from_dict(self.current_frame)
+        prev_score = prev_frame.score
+        prev_grid = self.current_frame["frame"]
+        if len(prev_grid) > 0 and isinstance(prev_grid[0], list) and len(prev_grid[0]) > 0 and isinstance(prev_grid[0][0], list):
+            prev_grid = prev_grid[0]
+
+        # Map action to GameAction
+        action_map = {
+            0: _GameAction.RESET,
+            1: _GameAction.ACTION1,
+            2: _GameAction.ACTION2,
+            3: _GameAction.ACTION3,
+            4: _GameAction.ACTION4,
+            5: _GameAction.ACTION5,
+            6: _GameAction.ACTION6,
+        }
+        game_action = action_map.get(action, _GameAction.ACTION6)
+
+        # Handle RESET via local env
+        if action == 0:
+            local_obs = self.local_env.reset()
+        else:
+            # Build data dict for local step
+            data = {}
+            if action_data:
+                data = action_data
+            local_obs = self.local_env.step(game_action, data=data)
+
+        response_data = self._local_response_to_dict(local_obs)
+
+        # Check for imitation match
+        imitation_match = False
+        if self.imitation_jsonl:
+            imitation_match = self._check_imitation_match(prev_grid, action, action_data)
+
+        # Update state
+        frame = ARCFrameData.from_dict(response_data)
+        if frame.guid:
+            self.current_guid = frame.guid
+        self.current_frame = response_data
+
+        # Get current grid for comparison
+        current_grid = response_data["frame"]
+        if len(current_grid) > 0 and isinstance(current_grid[0], list) and len(current_grid[0]) > 0 and isinstance(current_grid[0][0], list):
+            current_grid = current_grid[0]
+
+        # Calculate reward
+        reward = frame.score - prev_score
+
+        no_passing_penalty_applied = False
+        if self.enable_no_passing_penalty and reward == 0:
+            reward += self.no_passing_penalty_value
+            no_passing_penalty_applied = True
+
+        no_change_penalty_applied = False
+        no_change_detected = False
+        prev_array = np.array(prev_grid)
+        current_array = np.array(current_grid)
+        if prev_array.shape == current_array.shape and prev_array.size > 0:
+            frames_identical = np.array_equal(prev_array, current_array)
+            no_change_detected = frames_identical
+            if self.enable_no_change_penalty and frames_identical:
+                reward += self.no_change_penalty_value
+                no_change_penalty_applied = True
+
+        if imitation_match:
+            reward += self.imitation_reward
+
+        done = frame.state in ["WIN", "GAME_OVER"]
+        obs = self.render(self.mode)
+        score_change = frame.score - prev_score
+
+        info = {
+            "action_is_effective": True,
+            "won": frame.state == "WIN",
+            "is_action_valid": True,
+            "score": frame.score,
+            "state": frame.state,
+            "score_change": score_change,
+            "imitation_match": imitation_match,
+            "no_passing_penalty_applied": no_passing_penalty_applied,
+            "no_change_penalty_applied": no_change_penalty_applied,
+            "no_change_detected": no_change_detected,
+            "guid": self.current_guid
+        }
+
+        return obs, reward, done, info
+
     def render(self, mode=None):
         """Render the current state in the specified mode."""
         if mode is None:
@@ -660,7 +856,11 @@ class ARCEnv(BaseDiscreteActionEnv):
     
     def close(self):
         """Close the environment and clean up resources."""
-        self.session.close()
+        if self.use_local:
+            self.local_env = None
+            self.local_arcade = None
+        else:
+            self.session.close()
 
 
 class ARCWorker:
