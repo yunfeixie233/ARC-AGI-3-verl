@@ -151,7 +151,7 @@ requests-toolbelt==1.0.0
     # via langsmith
 rich==14.1.0
     # via smolagents
-sentry-sdk==2.35.0
+sentry-sdk==2.55.0
     # via wandb
 smmap==5.0.2
     # via gitdb
