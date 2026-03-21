@@ -286,8 +286,7 @@ If you find this work useful, please cite our paper:
   author       = {Xie, Yunfei and Lan, Shiyi and Wei, Chen},
   title        = {Adapting LLM Agents to Interactive Reasoning through Parallel Exploration},
   year         = {2025},
-  howpublished = {\url{https://github.com/yunfeixie233/ARC-AGI-3-verl}},
-  note         = {Preprint}
+  howpublished = {\url{https://github.com/yunfeixie233/ARC-AGI-3-verl}}
 }
 ```
 
