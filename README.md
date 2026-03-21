@@ -23,9 +23,9 @@ Adapting LLM Agents to Interactive Reasoning through Parallel Exploration
 </p>
 
 <p align="center">
-  <b>Yunfei Xie</b><sup>1</sup> &nbsp;&nbsp;
-  <b>Shiyi Lan</b><sup>2</sup> &nbsp;&nbsp;
-  <b>Chen Wei</b><sup>1</sup>
+  <b><a href="https://yunfeixie233.github.io/">Yunfei Xie</a></b><sup>1</sup> &nbsp;&nbsp;
+  <b><a href="https://shiyi-lan.github.io/">Shiyi Lan</a></b><sup>2</sup> &nbsp;&nbsp;
+  <b><a href="https://weichen582.github.io/">Chen Wei</a></b><sup>1</sup>
   <br>
   <sup>1</sup>Rice University &nbsp;&nbsp; <sup>2</sup>NVIDIA
 </p>
