@@ -240,33 +240,6 @@ Training is launched via shell scripts in `examples/vc33/`. We provide scripts f
 bash examples/vc33/run_vc33_gigpo.sh
 ```
 
-### Key Training Parameters
-
-The training scripts accept various configuration options. Here are the most important ones for ARC-AGI-3:
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `env.env_name` | `arc-agi-3` | Environment identifier |
-| `env.game_id` | `vc33-9851e02b` | Specific ARC-AGI-3 game to train on |
-| `env.max_steps` | `5` | Maximum actions per trajectory chunk (C=5) |
-| `env.arc_text_only` | `true` | Use text-only mode (grid representation) |
-| `env.arc_prompt_template` | `ARC_AGI_BASIC_TEMPLATE` | Prompt template for the agent |
-| `env.enable_persistence` | `true` | Maintain environment state across training steps |
-| `env.enable_sync` | `true` | Enable level-synchronized parallel sampling |
-| `env.sync_score_gap` | `1` | Score gap threshold to trigger synchronization |
-| `env.sync_strategy` | `random` | Sync policy: `random`, `best_only`, or `round_robin` |
-| `env.history_length` | `5` | Number of past steps included in context |
-| `env.history_format` | `v1` | History format: `v0` (full), `v1` (compact), `v2` (minimal) |
-| `env.history_type` | `valid` | Include only effective actions (`valid`) or all (`all`) |
-| `env.use_local` | `true` | Use local ARC engine (recommended for training) |
-| `env.enable_no_passing_penalty` | `true` | Apply penalty when score doesn't increase |
-| `env.no_passing_penalty_value` | `-0.1` | Penalty value for no progress |
-| `data.train_batch_size` | `128` | Number of parallel agent instances (k=128) |
-| `algorithm.adv_estimator` | `gigpo` | RL algorithm (GiGPO) |
-| `algorithm.gamma` | `0.95` | Discount factor |
-| `trainer.total_epochs` | `500` | Total training epochs |
-| `trainer.n_gpus_per_node` | `8` | Number of GPUs per node |
-
 ### Monitoring
 
 Training logs are tracked via [Weights & Biases](https://wandb.ai). The logger is configured by default:
