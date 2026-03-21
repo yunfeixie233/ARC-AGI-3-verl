@@ -282,11 +282,12 @@ verl_agent/
 If you find this work useful, please cite our paper:
 
 ```bibtex
-@inproceedings{xie2026adapting,
-  title={Adapting LLM Agents to Interactive Reasoning through Parallel Exploration},
-  author={Xie, Yunfei and Lan, Shiyi and Wei, Chen},
-  booktitle={International Conference on Learning Representations (ICLR)},
-  year={2026}
+@misc{xie2025adapting,
+  author       = {Xie, Yunfei and Lan, Shiyi and Wei, Chen},
+  title        = {Adapting LLM Agents to Interactive Reasoning through Parallel Exploration},
+  year         = {2025},
+  howpublished = {\url{https://github.com/yunfeixie233/ARC-AGI-3-verl}},
+  note         = {Preprint}
 }
 ```
 
